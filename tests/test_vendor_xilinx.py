@@ -1,3 +1,5 @@
+import re
+
 from amaranth.hdl import *
 from amaranth.build import *
 from amaranth.lib import io
@@ -83,6 +85,13 @@ class XilinxOOCTestCase(FHDLTestCase):
             elaboratable = Top()
         return platform.prepare(elaboratable, **kwargs)
 
+    def key(self, plan, module):
+        matches = re.findall(
+            r"amaranth_ooc_block " + re.escape(f'"{module}"') + r' "[^"]+" \\\s+([0-9a-f]{64}) ',
+            plan.files["top.tcl"])
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
     def test_no_blocks(self):
         plan = self.prepare(self.platform(blocks=()))
         self.assertNotIn("amaranth_ooc", plan.files["top.tcl"])
@@ -104,7 +113,7 @@ class XilinxOOCTestCase(FHDLTestCase):
         tcl = plan.files["top.tcl"]
         self.assertIn('add_files "handmade.v"\n', tcl)
         self.assertRegex(tcl,
-            r'amaranth_ooc_block "top.outer" "top_ooc_outer" \\\s+'
+            r'amaranth_ooc_block "top.outer" "top_ooc_outer" \\\s+[0-9a-f]{64} \\\s+'
             r'top_ooc_outer.dcp ooc_outer \\\s+'
             r'\[list "handmade.v" "top_ooc_outer.v" \] \\\s+'
             r'\[list \] \\\s+'
@@ -143,7 +152,7 @@ class XilinxOOCTestCase(FHDLTestCase):
         tcl = plan.files["top.tcl"]
         self.assertNotIn('add_files "handmade.v"\n', tcl)
         self.assertRegex(tcl,
-            r'amaranth_ooc_block "handmade" "handmade" \\\s+'
+            r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
             r'top_ooc_handmade.dcp ooc_handmade \\\s+'
             r'\[list "handmade.v" \] \\')
         self.assertRegex(tcl,
@@ -157,14 +166,55 @@ class XilinxOOCTestCase(FHDLTestCase):
                       plan.files["top_ooc_outer.xdc"])
         self.assertIn('[list "top_ooc_outer.xdc" ]', plan.files["top.tcl"])
 
-    def test_jobs(self):
-        plan = self.prepare(ooc_jobs="2")
-        self.assertIn('set ooc_jobs "2"\n', plan.files["top.tcl"])
+    def test_cache_dir(self):
+        plan = self.prepare(ooc_cache_dir="/cache/dir", ooc_jobs="2")
+        tcl = plan.files["top.tcl"]
+        self.assertIn('set ooc_cache_dir "/cache/dir"\n', tcl)
+        self.assertIn('set ooc_jobs "2"\n', tcl)
 
     def test_synth_design_opts(self):
         plan = self.prepare(synth_design_opts="-flatten_hierarchy none")
         self.assertRegex(plan.files["top.tcl"],
-            r'amaranth_ooc_block "top.outer" (.+\n){4}\s+"-flatten_hierarchy none"\n')
+            r'amaranth_ooc_block "top.outer" (.+\n){5}\s+"-flatten_hierarchy none"\n')
+
+    def test_key(self):
+        reference = self.key(self.prepare(), "top.outer")
+        # Unchanged inputs.
+        self.assertEqual(self.key(self.prepare(), "top.outer"), reference)
+        # A change outside of the block.
+        self.assertEqual(self.key(self.prepare(elaboratable=Top(other_step=2)), "top.outer"),
+                         reference)
+        # A change inside of the block.
+        self.assertNotEqual(self.key(self.prepare(elaboratable=Top(inner_step=2)), "top.outer"),
+                            reference)
+        # A change in the options of synthesis.
+        self.assertNotEqual(self.key(self.prepare(synth_design_opts="-flatten_hierarchy none"),
+                                     "top.outer"),
+                            reference)
+        # A change in a file read by the synthesis of the block.
+        platform = self.platform()
+        platform.add_file("extra.v", "module extra(); endmodule")
+        self.assertNotEqual(self.key(self.prepare(platform), "top.outer"), reference)
+
+    def test_key_nested(self):
+        blocks = [("top.outer", {}), ("top.outer.inner", {})]
+        reference = self.prepare(self.platform(blocks=blocks))
+        changed = self.prepare(self.platform(blocks=blocks), elaboratable=Top(inner_step=2))
+        self.assertNotEqual(self.key(changed, "top.outer.inner"),
+                            self.key(reference, "top.outer.inner"))
+        self.assertNotEqual(self.key(changed, "top.outer"),
+                            self.key(reference, "top.outer"))
+        self.assertEqual(changed.files["top_ooc_outer.v"], reference.files["top_ooc_outer.v"])
+
+    def test_key_owned_file(self):
+        blocks = [("top.outer", {}), ("handmade", {"files": ["handmade.v"]})]
+        reference = self.prepare(self.platform(blocks=blocks))
+        platform = self.platform(blocks=blocks)
+        platform.extra_files["handmade.v"] += "// changed\n"
+        changed = self.prepare(platform)
+        self.assertNotEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
+        # The owner of the file is a child of `top.outer`.
+        self.assertNotEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
 
     def test_wrong_toolchain(self):
         with self.assertRaisesRegex(NotImplementedError,

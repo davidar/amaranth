@@ -1,3 +1,4 @@
+import hashlib
 import re
 from abc import abstractmethod
 
@@ -608,6 +609,29 @@ class _VivadoOOCPlan:
                 self.levels.append([])
             self.levels[index].append(module)
 
+    def key(self, platform, module, synth_design_opts):
+        """Cache key of a block: covers every input of its synthesis, other than the version of
+        Vivado, which is only known when the build runs."""
+        block = platform._ooc_blocks[module]
+        sha = hashlib.sha256()
+        def feed(data):
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            sha.update(f"{len(data)}:".encode("ascii"))
+            sha.update(data)
+        feed("amaranth-vivado-ooc-1")
+        feed(platform._part)
+        feed(module)
+        feed(synth_design_opts)
+        feed(block.constraints or "")
+        feed(self.verilog.get(module, ""))
+        for filename in sorted(self.source_files(platform, module)):
+            feed(filename)
+            feed(platform.extra_files[filename])
+        for child in sorted(self.children[module]):
+            feed(self.key(platform, child, synth_design_opts))
+        return sha.hexdigest()
+
     def source_files(self, platform, module):
         """Additional source files read by the synthesis of a block: its own files and the files
         not used only by any block."""
@@ -651,6 +675,8 @@ class XilinxPlatform(TemplatedPlatform):
         * ``script_after_bitstream``: inserts commands after ``write_bitstream`` in Tcl script.
         * ``add_constraints``: inserts commands in XDC file.
         * ``vivado_opts``: adds extra options for ``vivado``.
+        * ``ooc_cache_dir``: names a directory in which the checkpoints of out-of-context blocks
+          are cached; see :meth:`add_ooc_block`.
         * ``ooc_jobs``: sets the maximum number of out-of-context synthesis runs that execute at
           once; by default, all runs that can execute at once do.
 
@@ -802,11 +828,25 @@ class XilinxPlatform(TemplatedPlatform):
             {% endfor %}
             {{get_override("script_after_read")|default("# (script_after_read placeholder)")}}
             {% if platform._ooc_blocks %}
+                set ooc_cache_dir {{get_override("ooc_cache_dir")|default("")|tcl_quote}}
                 set ooc_jobs {{get_override("ooc_jobs")|default("")|tcl_quote}}
+                set ooc_version [version -short]
                 set ooc_runs [list]
-                proc amaranth_ooc_block {module top dcp run sources constraints opts} {
-                    global ooc_runs
-                    puts "Amaranth: out-of-context block $module: synthesizing"
+                proc amaranth_ooc_entry {key} {
+                    global ooc_cache_dir ooc_version
+                    return [file join $ooc_cache_dir $key $ooc_version]
+                }
+                proc amaranth_ooc_block {module top key dcp run sources constraints opts} {
+                    global ooc_cache_dir ooc_runs
+                    if {$ooc_cache_dir eq ""} {
+                        puts "Amaranth: out-of-context block $module: no cache, synthesizing"
+                    } elseif {[file exists [file join [amaranth_ooc_entry $key] block.dcp]]} {
+                        puts "Amaranth: out-of-context block $module: cache hit ($key)"
+                        file copy -force [file join [amaranth_ooc_entry $key] block.dcp] $dcp
+                        return
+                    } else {
+                        puts "Amaranth: out-of-context block $module: cache miss ($key), synthesizing"
+                    }
                     create_fileset -srcset $run
                     add_files -fileset $run $sources
                     set_property top $top [get_filesets $run]
@@ -819,10 +859,10 @@ class XilinxPlatform(TemplatedPlatform):
                         -srcset $run -constrset ${run}_constrs
                     set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} \
                         -value "-mode out_of_context $opts" -objects [get_runs $run]
-                    lappend ooc_runs [list $run $module $dcp]
+                    lappend ooc_runs [list $run $module $key $dcp]
                 }
                 proc amaranth_ooc_synthesize {} {
-                    global ooc_jobs ooc_runs
+                    global ooc_cache_dir ooc_jobs ooc_runs
                     if {[llength $ooc_runs] == 0} {
                         return
                     }
@@ -830,13 +870,26 @@ class XilinxPlatform(TemplatedPlatform):
                     set jobs [expr {$ooc_jobs eq "" ? [llength $runs] : $ooc_jobs}]
                     launch_runs $runs -jobs $jobs
                     foreach entry $ooc_runs {
-                        lassign $entry run module dcp
+                        lassign $entry run module key dcp
                         wait_on_run $run
                         set directory [get_property DIRECTORY [get_runs $run]]
                         if {[get_property PROGRESS [get_runs $run]] ne "100%"} {
                             error "Out-of-context synthesis of $module failed; see $directory/runme.log"
                         }
                         file copy -force [glob -directory $directory *.dcp] $dcp
+                        if {$ooc_cache_dir ne ""} {
+                            set entry [amaranth_ooc_entry $key]
+                            set temp $entry.[pid].tmp
+                            file mkdir $temp
+                            file copy -force $dcp [file join $temp block.dcp]
+                            set f [open [file join $temp module] w]
+                            puts $f $module
+                            close $f
+                            if {[catch {file rename $temp $entry}]} {
+                                file delete -force $temp
+                            }
+                            puts "Amaranth: out-of-context block $module: stored in cache ($key)"
+                        }
                     }
                     set ooc_runs [list]
                 }
@@ -844,6 +897,7 @@ class XilinxPlatform(TemplatedPlatform):
                     {% for module in level %}
                         {% set stem = platform._vivado_ooc_stem(name, module) %}
                         amaranth_ooc_block {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}} \
+                            {{ooc.key(platform, module, ooc_synth_opts)}} \
                             {{name}}_ooc_{{stem}}.dcp ooc_{{stem}} \
                             [list {% for file in ooc.synth_sources(platform, name, module) %}{{file|tcl_quote}} {% endfor %}] \
                             [list {% for file in ooc.synth_constraints(platform, name, module) %}{{file|tcl_quote}} {% endfor %}] \
@@ -1408,12 +1462,20 @@ class XilinxPlatform(TemplatedPlatform):
         of the design is then synthesized against the checkpoints of the blocks it instantiates,
         and implemented as a whole. Synthesis does not optimize across the boundary of a block.
 
+        If the ``ooc_cache_dir`` override names a directory, the checkpoint of each block is stored
+        there, under a key that covers every input of its synthesis: the Verilog source of the
+        block, the files it reads, its constraints, the part, the ``synth_design_opts`` override,
+        the keys of the blocks it instantiates, and the version of Vivado. A later build that
+        finds a checkpoint under the same key uses it instead of running synthesis. The Vivado log
+        has a line for each block stating whether its checkpoint was found in the cache. Entries
+        are never removed from the cache; the directory may be deleted at any time.
+
         For example, to synthesize the submodule ``cpu`` of the design ``top`` out of context:
 
         .. code::
 
             platform.add_ooc_block("top.cpu")
-            platform.build(Top())
+            platform.build(Top(), ooc_cache_dir="/var/cache/amaranth-ooc")
 
         Parameters
         ----------
