@@ -484,3 +484,13 @@ class XilinxOOCTestCase(FHDLTestCase):
         with self.assertRaisesRegex(ValueError,
                 r"^Out-of-context block 'top.missing' is not defined by the design$"):
             self.prepare(self.platform(blocks=[("top.missing", {"files": ["handmade.v"]})]))
+
+
+class XilinxVivadoScriptTestCase(FHDLTestCase):
+    def prepare(self, **kwargs):
+        return MockXilinxPlatform().prepare(Top(), **kwargs).files["top.tcl"]
+
+    def test_script_after_opt(self):
+        self.assertNotIn("script_after_opt", self.prepare())
+        tcl = self.prepare(script_after_opt="power_opt_design")
+        self.assertIn("opt_design\npower_opt_design\nplace_design\n", tcl)

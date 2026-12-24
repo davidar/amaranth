@@ -788,6 +788,7 @@ class XilinxPlatform(TemplatedPlatform):
         * ``script_after_read``: inserts commands after ``read_xdc`` in Tcl script.
         * ``synth_design_opts``: sets options for ``synth_design``.
         * ``script_after_synth``: inserts commands after ``synth_design`` in Tcl script.
+        * ``script_after_opt``: inserts commands after ``opt_design`` in Tcl script.
         * ``script_after_place``: inserts commands after ``place_design`` in Tcl script.
         * ``script_after_route``: inserts commands after ``route_design`` in Tcl script.
         * ``script_before_bitstream``: inserts commands before ``write_bitstream`` in Tcl script.
@@ -1067,6 +1068,9 @@ class XilinxPlatform(TemplatedPlatform):
             report_utilization -hierarchical -file {{name}}_utilization_hierarchical_synth.rpt
             report_utilization -file {{name}}_utilization_synth.rpt
             opt_design
+            {% if get_override("script_after_opt") is defined %}
+            {{get_override("script_after_opt")}}
+            {% endif %}
             place_design
             {{get_override("script_after_place")|default("# (script_after_place placeholder)")}}
             report_utilization -hierarchical -file {{name}}_utilization_hierarchical_place.rpt
