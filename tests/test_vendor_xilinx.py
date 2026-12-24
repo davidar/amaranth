@@ -336,6 +336,14 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertNotEqual(self.key(ports, "handmade"), self.key(reference, "handmade"))
         self.assertEqual(self.key(ports, "top.outer"), self.key(reference, "top.outer"))
 
+    def test_nested_file_block_src_attrs(self):
+        # A module name in a `src` attribute, such as the name of the Python file that generated
+        # the Verilog file, is not an instance.
+        plan = self.prepare(self.nested_file_platform(
+            leaf='(* src = "/work/handmade.py:12" *)\n' + LEAF_V))
+        self.assertEqual(self.sources(plan, "leaf"), ["leaf.v"])
+        self.assertEqual(self.sources(plan, "handmade"), ["handmade.v", "top_ooc_leaf_stub.v"])
+
     def test_wrong_nested_file_block_cycle(self):
         platform = self.nested_file_platform(
             leaf=LEAF_V.replace("always @(posedge clk) y <= a ^ 8'h5a;",

@@ -681,7 +681,14 @@ class _VivadoOOCPlan:
         self.owned_files = owned_files
 
         source_suffixes = (".v", ".sv", ".vhd", ".vhdl")
-        scans = {filename: _hdl_scan(filename, platform.extra_files[filename])
+        # The `src` attributes that Yosys emits name the source files of the design, which may
+        # have the same names as modules; they do not instantiate anything.
+        def scan(filename):
+            text = platform.extra_files[filename]
+            if filename.endswith((".v", ".sv")):
+                text = _strip_src_attrs(text)
+            return _hdl_scan(filename, text)
+        scans = {filename: scan(filename)
                  for filename in platform.extra_files
                  if filename.endswith(source_suffixes) or filename in owned_files}
         def mentions(filename, module):
