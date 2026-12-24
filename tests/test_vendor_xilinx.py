@@ -265,8 +265,72 @@ class XilinxOOCTestCase(FHDLTestCase):
                             reference)
         # A change in a file read by the synthesis of the block.
         platform = self.platform()
-        platform.add_file("extra.v", "module extra(); endmodule")
+        platform.extra_files["handmade.v"] += "// changed\n"
         self.assertNotEqual(self.key(self.prepare(platform), "top.outer"), reference)
+        # A file that the block does not need.
+        platform = self.platform()
+        platform.add_file("extra.v", "module extra(); endmodule")
+        self.assertEqual(self.key(self.prepare(platform), "top.outer"), reference)
+
+    def sources(self, plan, module):
+        matches = re.findall(
+            r"amaranth_ooc_block " + re.escape(f'"{module}"') + r' .*\n.*\n.*\n\s+\[list (.*)\] \\',
+            plan.files["top.tcl"])
+        self.assertEqual(len(matches), 1)
+        return re.findall(r'"([^"]+)"', matches[0])
+
+    def test_shared_files(self):
+        platform = self.platform(blocks=[("top.outer", {}), ("top.other", {})])
+        platform.extra_files["handmade.v"] = HANDMADE_V.replace(
+            "always @(posedge clk) y <= a ^ 8'h5a;",
+            "`include \"handmade.vh\"\n    helper u_helper(.clk(clk), .a(a), .y(y));")
+        platform.add_file("handmade.vh", "// header\n")
+        platform.add_file("helper.v", "module helper(input clk, input [7:0] a, output [7:0] y);"
+                                      " assign y = a; endmodule")
+        platform.add_file("unrelated.v", "module unrelated(); endmodule")
+        platform.add_file("defines.v", "`define WIDTH 8")
+        plan = self.prepare(platform)
+        tcl = plan.files["top.tcl"]
+        # The top-level design reads every file.
+        for filename in ["handmade.v", "helper.v", "unrelated.v", "defines.v"]:
+            self.assertIn(f'add_files "{filename}"\n', tcl)
+        # A block reads the files that define what it instantiates, transitively, and the files
+        # that define nothing that can be found.
+        self.assertEqual(self.sources(plan, "top.outer"),
+                         ["handmade.v", "helper.v", "defines.v", "top_ooc_outer.v"])
+        self.assertEqual(self.sources(plan, "top.other"),
+                         ["defines.v", "top_ooc_other.v"])
+
+        def key_after(filename, text):
+            changed = self.platform(blocks=[("top.outer", {}), ("top.other", {})])
+            for name, contents in platform.extra_files.items():
+                changed.extra_files[name] = contents
+            changed.extra_files[filename] = text
+            return self.prepare(changed)
+        reference = {module: self.key(plan, module) for module in ["top.outer", "top.other"]}
+        for filename, outer_changes, other_changes in [
+                    ("helper.v",    True,  False),
+                    ("handmade.vh", True,  False),
+                    ("unrelated.v", False, False),
+                    ("defines.v",   True,  True),
+                ]:
+            changed = key_after(filename, platform.extra_files[filename] + "// changed\n")
+            self.assertEqual(self.key(changed, "top.outer") != reference["top.outer"],
+                             outer_changes, filename)
+            self.assertEqual(self.key(changed, "top.other") != reference["top.other"],
+                             other_changes, filename)
+
+    def test_shared_files_vhdl(self):
+        platform = self.platform()
+        platform.extra_files["handmade.v"] = HANDMADE_V.replace(
+            "always @(posedge clk) y <= a ^ 8'h5a;", "Vcore u_vcore(.clk(clk), .a(a), .y(y));")
+        platform.add_file("vcore.vhd",
+            "-- entity Unrelated is\n"
+            "entity VCORE is port (clk : in bit); end entity;\n")
+        platform.add_file("other.vhd", "entity other is end entity;\n")
+        plan = self.prepare(platform)
+        self.assertEqual(self.sources(plan, "top.outer"),
+                         ["handmade.v", "vcore.vhd", "top_ooc_outer.v"])
 
     def test_key_nested(self):
         blocks = [("top.outer", {}), ("top.outer.inner", {})]

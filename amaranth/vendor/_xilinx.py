@@ -476,25 +476,32 @@ def _split_rtlil(rtlil_text):
     return "".join(preamble), modules
 
 
-def _hdl_identifiers(filename, text):
-    # Collect the identifiers in a Verilog, SystemVerilog, or VHDL source file, outside of comments.
-    # String literals are kept, so that the result errs on the side of including a name.
+def _hdl_scan(filename, text):
+    # Collect the identifiers in a Verilog, SystemVerilog, or VHDL source file outside of comments,
+    # and the names of the modules, packages, and other design units it defines. String literals
+    # are kept, so that the identifiers err on the side of including a name. VHDL names are folded
+    # to lower case.
     if filename.endswith((".vhd", ".vhdl")):
-        token_re = r'--[^\n]*|/\*.*?\*/|"(?:[^"\n])*"?|([A-Za-z][A-Za-z0-9_]*)|\\([^\\\n]*)\\?'
-        fold = str.lower
+        comment_re    = r'--[^\n]*|/\*.*?(?:\*/|$)|("[^"\n]*"?)'
+        identifier_re = r'[A-Za-z][A-Za-z0-9_]*|\\[^\\\n]*\\?'
+        unit_re       = (r'\b(?:entity\s+(\w+)\s+is|package\s+(?:body\s+)?(\w+)\s+is'
+                         r'|configuration\s+(\w+)\s+of)\b')
+        fold          = str.lower
+        flags         = re.IGNORECASE
     else:
-        token_re = r'//[^\n]*|/\*.*?(?:\*/|$)|"(?:[^"\\\n]|\\.)*"?|' \
-                   r'([A-Za-z_][A-Za-z0-9_$]*)|\\(\S+)'
-        fold = lambda identifier: identifier
-    identifiers = set()
-    for match in re.finditer(token_re, text, re.DOTALL):
-        identifier = match.group(1) or match.group(2)
-        if identifier:
-            identifiers.add(fold(identifier))
-        elif match.group(0).startswith('"'):
-            identifiers.update(fold(identifier) for identifier in
-                               re.findall(r"[A-Za-z_][A-Za-z0-9_$]*", match.group(0)))
-    return identifiers
+        comment_re    = r'//[^\n]*|/\*.*?(?:\*/|$)|("(?:[^"\\\n]|\\.)*"?)'
+        identifier_re = r'[A-Za-z_][A-Za-z0-9_$]*|\\\S+'
+        unit_re       = (r'\b(?:module|macromodule|interface|program|primitive|package|checker'
+                         r'|config)\s+(?:(?:automatic|static)\s+)?([A-Za-z_][A-Za-z0-9_$]*|\\\S+)')
+        fold          = lambda name: name
+        flags         = 0
+    text = re.sub(comment_re, lambda match: match.group(1) or " ", text, flags=re.DOTALL)
+    def unescape(name):
+        return name.strip("\\") if name.startswith("\\") else name
+    identifiers = {fold(unescape(name)) for name in re.findall(identifier_re, text)}
+    units = {fold(unescape(name)) for match in re.finditer(unit_re, text, flags)
+                                  for name in match.groups() if name}
+    return identifiers, units
 
 
 class _VivadoOOCPlan:
@@ -543,15 +550,18 @@ class _VivadoOOCPlan:
                 owned_files[filename] = module
         self.owned_files = owned_files
 
-        # A block instantiates the blocks defined by files whose module names are mentioned by its
-        # own files. This is how a block defined by files contains other such blocks.
-        file_blocks = [module for module in blocks if f"\\{module}" not in modules]
-        identifiers = {filename: _hdl_identifiers(filename, platform.extra_files[filename])
-                       for filename in owned_files}
+        source_suffixes = (".v", ".sv", ".vhd", ".vhdl")
+        scans = {filename: _hdl_scan(filename, platform.extra_files[filename])
+                 for filename in platform.extra_files
+                 if filename.endswith(source_suffixes) or filename in owned_files}
         def mentions(filename, module):
             if filename.endswith((".vhd", ".vhdl")):
                 module = module.lower()
-            return module in identifiers[filename]
+            return module in scans[filename][0]
+
+        # A block instantiates the blocks defined by files whose module names are mentioned by its
+        # own files. This is how a block defined by files contains other such blocks.
+        file_blocks = [module for module in blocks if f"\\{module}" not in modules]
         file_children = {
             module: [child for child in file_blocks
                      if child != module and any(mentions(filename, child)
@@ -562,7 +572,7 @@ class _VivadoOOCPlan:
         # Collect the modules a part of the design consists of, and the blocks it instantiates;
         # the traversal stops at the blocks, which are separate parts.
         def collect(root):
-            contents, children = set(), []
+            contents, children, externals = set(), [], set()
             def visit(rtlil_name):
                 if rtlil_name in contents:
                     return
@@ -573,9 +583,12 @@ class _VivadoOOCPlan:
                             children.append(rtlil_names[cell_type])
                     elif cell_type in modules:
                         visit(cell_type)
+                    elif cell_type.startswith("\\"):
+                        externals.add(cell_type[1:])
             visit(root)
             # Emit the modules in the order of the original design, to keep the output stable.
-            return [rtlil_name for rtlil_name in modules if rtlil_name in contents], children
+            return ([rtlil_name for rtlil_name in modules if rtlil_name in contents], children,
+                    externals)
 
         # Vivado cannot synthesize a module with an escaped name, such as `\top.cpu`, as the top
         # module of a run; give the blocks defined by the design plain names.
@@ -612,21 +625,61 @@ class _VivadoOOCPlan:
                 preamble + "".join(rename(modules[rtlil_name][0]) for rtlil_name in contents),
                 strip_internal_attrs=True)
 
-        top_contents, self.top_children = collect(top)
+        top_contents, self.top_children, _ = collect(top)
         self.top_verilog = convert(top_contents)
 
         self.verilog  = {}
         self.children = {}
+        externals     = {}
         for module in blocks:
             rtlil_name = f"\\{module}"
             if rtlil_name in modules:
-                contents, self.children[module] = collect(rtlil_name)
+                contents, self.children[module], externals[module] = collect(rtlil_name)
                 self.verilog[module] = convert(contents)
             else:
-                self.children[module] = []
+                self.children[module], externals[module] = [], set()
             for child in file_children[module]:
                 if child not in self.children[module]:
                     self.children[module].append(child)
+
+        # The synthesis of a block reads its own files, and those of the files not used only by
+        # any block that define a module or another design unit it needs: one instantiated by its
+        # part of the design, or mentioned by a file it reads, transitively. A file that defines no
+        # design unit that can be found is read by every block. A file of another kind, such as an
+        # include file or a memory image, is included in the cache key of a block when its name is
+        # mentioned by a file the block reads.
+        shared_files = [filename for filename in platform.iter_files(*source_suffixes)
+                        if filename not in owned_files]
+        definers = {}
+        for filename in shared_files:
+            for unit in scans[filename][1]:
+                definers.setdefault(unit, []).append(filename)
+        always_read = [filename for filename in shared_files if not scans[filename][1]]
+        self._sources = {}
+        self._mentioned_files = {}
+        for module, block in blocks.items():
+            read  = set(block.files) | set(always_read)
+            names = set(externals[module])
+            for filename in read:
+                names |= scans[filename][0]
+            seen = set()
+            while names - seen:
+                name = (names - seen).pop()
+                seen.add(name)
+                for filename in definers.get(name, []) + definers.get(name.lower(), []):
+                    if filename not in read:
+                        read.add(filename)
+                        names |= scans[filename][0]
+            self._sources[module] = \
+                [filename for filename in platform.iter_files(*source_suffixes)
+                 if filename in read and owned_files.get(filename, module) == module]
+            texts = [platform.extra_files[filename] for filename in self._sources[module]]
+            texts += [platform.extra_files[filename] for filename in block.files
+                      if filename not in self._sources[module]]
+            self._mentioned_files[module] = sorted(
+                filename for filename in platform.extra_files
+                if filename not in read and not filename.endswith(source_suffixes + (".xdc",))
+                and any(filename in text for text in texts))
 
         reachable = set()
         def reach(module):
@@ -680,15 +733,17 @@ class _VivadoOOCPlan:
         for filename in sorted(self.source_files(platform, module)):
             feed(filename)
             feed(platform.extra_files[filename])
+        for filename in self._mentioned_files[module]:
+            feed(filename)
+            feed(platform.extra_files[filename])
         for child in sorted(self.children[module]):
             feed(self.key(platform, child, synth_design_opts))
         return sha.hexdigest()
 
     def source_files(self, platform, module):
         """Additional source files read by the synthesis of a block: its own files and the files
-        not used only by any block."""
-        return [filename for filename in platform.iter_files(".v", ".sv", ".vhd", ".vhdl")
-                if self.owned_files.get(filename, module) == module]
+        not used only by any block that it needs."""
+        return list(self._sources[module])
 
     def synth_sources(self, platform, name, module):
         """Files read by the synthesis of a block: additional source files, the Verilog source of
@@ -1524,8 +1579,9 @@ class XilinxPlatform(TemplatedPlatform):
 
         If the ``ooc_cache_dir`` override names a directory, the checkpoint of each block is stored
         there, under a key that covers every input of its synthesis: the Verilog source of the
-        block, the files it reads, its constraints, the part, the ``synth_design_opts`` override,
-        the keys of the blocks it instantiates, and the version of Vivado. A later build that
+        block, the files it reads and any other added files they mention by name (such as include
+        files), its constraints, the part, the ``synth_design_opts`` override, the keys of the
+        blocks it instantiates, and the version of Vivado. A later build that
         finds a checkpoint under the same key uses it instead of running synthesis. The Vivado log
         has a line for each block stating whether its checkpoint was found in the cache. Entries
         are never removed from the cache; the directory may be deleted at any time.
@@ -1554,7 +1610,10 @@ class XilinxPlatform(TemplatedPlatform):
         files : iterable of str
             Names of files added with :meth:`add_file` that are used only by this block. They
             are read by the synthesis of this block and not by the synthesis of the rest of the
-            design. All other Verilog and VHDL files added with :meth:`add_file` are read by the
+            design. Of the other Verilog and VHDL files added with :meth:`add_file`, the synthesis
+            of a block reads those that define a module, package, or entity the block needs: one
+            instantiated by the part of the design in the block, or named by a file the block
+            reads, transitively. A file in which no such definition can be found is read by the
             synthesis of every block.
         constraints : str or None
             XDC constraints for the synthesis of this block, such as ``create_clock`` commands
