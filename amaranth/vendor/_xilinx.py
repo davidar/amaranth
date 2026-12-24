@@ -6,6 +6,7 @@ from ..hdl._ir import RequirePosedge
 from ..lib.cdc import ResetSynchronizer
 from ..lib import io, wiring
 from ..build import *
+from ..back import verilog
 
 
 __all__ = ["XilinxPlatform"]
@@ -433,6 +434,203 @@ class DDRBufferUltrascale(io.DDRBuffer):
         return m
 
 
+class _OOCBlock:
+    """A module synthesized out of context by the Vivado toolchain; see
+    :meth:`XilinxPlatform.add_ooc_block`."""
+
+    def __init__(self, module, files, constraints):
+        self.module      = module
+        self.files       = files
+        self.constraints = constraints
+
+
+def _split_rtlil(rtlil_text):
+    # Split RTLIL text into the lines outside any module and one chunk per module. A chunk runs
+    # from the module's attributes to its `end`, and records the types of the cells it contains.
+    preamble = []
+    modules  = {}
+    pending  = []
+    current  = None
+    for line in rtlil_text.splitlines(keepends=True):
+        if current is None:
+            if line.startswith("attribute "):
+                pending.append(line)
+            elif line.startswith("module "):
+                name, = line.split()[1:]
+                current = (name, pending + [line], [])
+                pending = []
+            elif line.strip():
+                preamble += pending
+                preamble.append(line)
+                pending = []
+        else:
+            name, lines, cell_types = current
+            lines.append(line)
+            if line.startswith("  cell "):
+                cell_types.append(line.split()[1])
+            elif line.rstrip("\r\n") == "end":
+                modules[name] = ("".join(lines), cell_types)
+                current = None
+    assert current is None and not pending
+    return "".join(preamble), modules
+
+
+class _VivadoOOCPlan:
+    """The out-of-context blocks of a design: the Verilog source of the top-level design and of
+    each block, the blocks instantiated directly by each of them, and the order in which the blocks
+    are synthesized."""
+
+    def __init__(self, platform, rtlil_text, name):
+        blocks = platform._ooc_blocks
+        preamble, modules = _split_rtlil(rtlil_text)
+
+        top = f"\\{name}"
+        assert top in modules
+        rtlil_names = {f"\\{module}": module for module in blocks}
+        if top in rtlil_names:
+            raise ValueError(f"Out-of-context block {name!r} is the top-level module of the "
+                             f"design")
+        all_cell_types = {cell_type for _, cell_types in modules.values()
+                                    for cell_type in cell_types}
+        for rtlil_name, module in rtlil_names.items():
+            if rtlil_name in modules:
+                continue
+            if not blocks[module].files:
+                raise ValueError(f"Out-of-context block {module!r} is not defined by the design, "
+                                 f"and no files defining it were given")
+            if rtlil_name not in all_cell_types:
+                raise ValueError(f"Out-of-context block {module!r} is not instantiated in the "
+                                 f"design")
+
+        owned_files = {}
+        for module, block in blocks.items():
+            for filename in block.files:
+                if filename not in platform.extra_files:
+                    raise ValueError(f"File {filename!r} of out-of-context block {module!r} has "
+                                     f"not been added to the platform")
+                if filename in owned_files:
+                    raise ValueError(f"File {filename!r} is used by out-of-context blocks "
+                                     f"{owned_files[filename]!r} and {module!r}")
+                owned_files[filename] = module
+        self.owned_files = owned_files
+
+        # Collect the modules a part of the design consists of, and the blocks it instantiates;
+        # the traversal stops at the blocks, which are separate parts.
+        def collect(root):
+            contents, children = set(), []
+            def visit(rtlil_name):
+                if rtlil_name in contents:
+                    return
+                contents.add(rtlil_name)
+                for cell_type in modules[rtlil_name][1]:
+                    if cell_type in rtlil_names:
+                        if rtlil_names[cell_type] not in children:
+                            children.append(rtlil_names[cell_type])
+                    elif cell_type in modules:
+                        visit(cell_type)
+            visit(root)
+            # Emit the modules in the order of the original design, to keep the output stable.
+            return [rtlil_name for rtlil_name in modules if rtlil_name in contents], children
+
+        # Vivado cannot synthesize a module with an escaped name, such as `\top.cpu`, as the top
+        # module of a run; give the blocks defined by the design plain names.
+        self.verilog_names = {}
+        renames = {}
+        for module in blocks:
+            rtlil_name = f"\\{module}"
+            if rtlil_name in modules:
+                verilog_name = f"{name}_ooc_{platform._vivado_ooc_stem(name, module)}"
+                if f"\\{verilog_name}" in modules or f"\\{verilog_name}" in all_cell_types:
+                    raise ValueError(f"Out-of-context block {module!r} cannot be renamed to "
+                                     f"{verilog_name!r}, since a module with that name exists")
+                renames[rtlil_name] = f"\\{verilog_name}"
+            else:
+                verilog_name = module
+            self.verilog_names[module] = verilog_name
+
+        def rename(chunk):
+            lines = chunk.splitlines(keepends=True)
+            for index, line in enumerate(lines):
+                if line.startswith("module "):
+                    rtlil_name, = line.split()[1:]
+                    if rtlil_name in renames:
+                        lines[index] = f"module {renames[rtlil_name]}\n"
+                elif line.startswith("  cell "):
+                    cell_type = line.split()[1]
+                    if cell_type in renames:
+                        lines[index] = line.replace(f"cell {cell_type} ",
+                                                    f"cell {renames[cell_type]} ", 1)
+            return "".join(lines)
+
+        def convert(contents):
+            return verilog._convert_rtlil_text(
+                preamble + "".join(rename(modules[rtlil_name][0]) for rtlil_name in contents),
+                strip_internal_attrs=True)
+
+        top_contents, self.top_children = collect(top)
+        self.top_verilog = convert(top_contents)
+
+        self.verilog  = {}
+        self.children = {}
+        for module in blocks:
+            rtlil_name = f"\\{module}"
+            if rtlil_name in modules:
+                contents, self.children[module] = collect(rtlil_name)
+                self.verilog[module] = convert(contents)
+            else:
+                self.children[module] = []
+
+        reachable = set()
+        def reach(module):
+            if module not in reachable:
+                reachable.add(module)
+                for child in self.children[module]:
+                    reach(child)
+        for module in self.top_children:
+            reach(module)
+        for module in blocks:
+            if module not in reachable:
+                raise ValueError(f"Out-of-context block {module!r} is not instantiated in the "
+                                 f"design")
+
+        # A block is synthesized after the blocks it instantiates, since its synthesis reads their
+        # checkpoints. The checkpoint of a block leaves the blocks it instantiates as black boxes;
+        # the synthesis of the top-level design reads the checkpoints of all blocks.
+        self.levels = []
+        level_of = {}
+        def level(module):
+            if module not in level_of:
+                level_of[module] = 1 + max(map(level, self.children[module]), default=-1)
+            return level_of[module]
+        for module in blocks:
+            index = level(module)
+            while len(self.levels) <= index:
+                self.levels.append([])
+            self.levels[index].append(module)
+
+    def source_files(self, platform, module):
+        """Additional source files read by the synthesis of a block: its own files and the files
+        not used only by any block."""
+        return [filename for filename in platform.iter_files(".v", ".sv", ".vhd", ".vhdl")
+                if self.owned_files.get(filename, module) == module]
+
+    def synth_sources(self, platform, name, module):
+        """Files read by the synthesis of a block: additional source files, the Verilog source of
+        the block, and the checkpoints of the blocks it instantiates."""
+        sources = self.source_files(platform, module)
+        if module in self.verilog:
+            sources.append(f"{name}_ooc_{platform._vivado_ooc_stem(name, module)}.v")
+        for child in self.children[module]:
+            sources.append(f"{name}_ooc_{platform._vivado_ooc_stem(name, child)}.dcp")
+        return sources
+
+    def synth_constraints(self, platform, name, module):
+        """Constraint files read by the synthesis of a block."""
+        if platform._ooc_blocks[module].constraints is None:
+            return []
+        return [f"{name}_ooc_{platform._vivado_ooc_stem(name, module)}.xdc"]
+
+
 class XilinxPlatform(TemplatedPlatform):
     """
     .. rubric:: Vivado toolchain
@@ -453,6 +651,8 @@ class XilinxPlatform(TemplatedPlatform):
         * ``script_after_bitstream``: inserts commands after ``write_bitstream`` in Tcl script.
         * ``add_constraints``: inserts commands in XDC file.
         * ``vivado_opts``: adds extra options for ``vivado``.
+        * ``ooc_jobs``: sets the maximum number of out-of-context synthesis runs that execute at
+          once; by default, all runs that can execute at once do.
 
     Build products:
         * ``{{name}}.log``: Vivado log.
@@ -470,6 +670,7 @@ class XilinxPlatform(TemplatedPlatform):
         * ``{{name}}_timing.rpt``: Vivado report.
         * ``{{name}}_power.rpt``: Vivado report.
         * ``{{name}}_route.dcp``: Vivado design checkpoint.
+        * ``{{name}}_ooc_{{block}}.dcp``: Vivado design checkpoint of an out-of-context block.
         * ``{{name}}.bit``: binary bitstream with metadata.
         * ``{{name}}.bin``: binary bitstream.
 
@@ -572,7 +773,11 @@ class XilinxPlatform(TemplatedPlatform):
         """,
         "{{name}}.v": r"""
             /* {{autogenerated}} */
-            {{emit_verilog()}}
+            {% if platform._ooc_blocks -%}
+                {{platform._vivado_ooc_plan(emit_rtlil(), name).top_verilog}}
+            {% else -%}
+                {{emit_verilog()}}
+            {% endif %}
         """,
         "{{name}}.debug.v": r"""
             /* {{autogenerated}} */
@@ -581,8 +786,14 @@ class XilinxPlatform(TemplatedPlatform):
         "{{name}}.tcl": r"""
             # {{autogenerated}}
             create_project -force -name {{name}} -part {{platform._part}}
+            {% if platform._ooc_blocks %}
+                {% set ooc = platform._vivado_ooc_plan(emit_rtlil(), name) %}
+                {% set ooc_synth_opts = get_override("synth_design_opts")|default("") %}
+            {% endif %}
             {% for file in platform.iter_files(".v", ".sv", ".vhd", ".vhdl") -%}
-                add_files {{file|tcl_quote}}
+                {% if not platform._ooc_blocks or file not in ooc.owned_files -%}
+                    add_files {{file|tcl_quote}}
+                {% endif %}
             {% endfor %}
             add_files {{name}}.v
             read_xdc {{name}}.xdc
@@ -590,7 +801,69 @@ class XilinxPlatform(TemplatedPlatform):
                 read_xdc {{file|tcl_quote}}
             {% endfor %}
             {{get_override("script_after_read")|default("# (script_after_read placeholder)")}}
+            {% if platform._ooc_blocks %}
+                set ooc_jobs {{get_override("ooc_jobs")|default("")|tcl_quote}}
+                set ooc_runs [list]
+                proc amaranth_ooc_block {module top dcp run sources constraints opts} {
+                    global ooc_runs
+                    puts "Amaranth: out-of-context block $module: synthesizing"
+                    create_fileset -srcset $run
+                    add_files -fileset $run $sources
+                    set_property top $top [get_filesets $run]
+                    create_fileset -constrset ${run}_constrs
+                    if {[llength $constraints] != 0} {
+                        add_files -fileset ${run}_constrs $constraints
+                        set_property USED_IN {synthesis out_of_context} [get_files -of_objects [get_filesets ${run}_constrs]]
+                    }
+                    create_run $run -flow [get_property FLOW [get_runs synth_1]] \
+                        -srcset $run -constrset ${run}_constrs
+                    set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} \
+                        -value "-mode out_of_context $opts" -objects [get_runs $run]
+                    lappend ooc_runs [list $run $module $dcp]
+                }
+                proc amaranth_ooc_synthesize {} {
+                    global ooc_jobs ooc_runs
+                    if {[llength $ooc_runs] == 0} {
+                        return
+                    }
+                    set runs [lmap entry $ooc_runs {lindex $entry 0}]
+                    set jobs [expr {$ooc_jobs eq "" ? [llength $runs] : $ooc_jobs}]
+                    launch_runs $runs -jobs $jobs
+                    foreach entry $ooc_runs {
+                        lassign $entry run module dcp
+                        wait_on_run $run
+                        set directory [get_property DIRECTORY [get_runs $run]]
+                        if {[get_property PROGRESS [get_runs $run]] ne "100%"} {
+                            error "Out-of-context synthesis of $module failed; see $directory/runme.log"
+                        }
+                        file copy -force [glob -directory $directory *.dcp] $dcp
+                    }
+                    set ooc_runs [list]
+                }
+                {% for level in ooc.levels %}
+                    {% for module in level %}
+                        {% set stem = platform._vivado_ooc_stem(name, module) %}
+                        amaranth_ooc_block {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}} \
+                            {{name}}_ooc_{{stem}}.dcp ooc_{{stem}} \
+                            [list {% for file in ooc.synth_sources(platform, name, module) %}{{file|tcl_quote}} {% endfor %}] \
+                            [list {% for file in ooc.synth_constraints(platform, name, module) %}{{file|tcl_quote}} {% endfor %}] \
+                            {{ooc_synth_opts|tcl_quote}}
+                    {% endfor %}
+                    amaranth_ooc_synthesize
+                {% endfor %}
+                {% for level in ooc.levels %}
+                    {% for module in level %}
+                        read_checkpoint {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}.dcp
+                    {% endfor %}
+                {% endfor %}
+            {% endif %}
             synth_design -top {{name}} {{get_override("synth_design_opts")}}
+            {% if platform._ooc_blocks %}
+                set black_boxes [get_cells -quiet -hierarchical -filter IS_BLACKBOX]
+                if {[llength $black_boxes] != 0} {
+                    error "Black boxes are left after reading out-of-context checkpoints: $black_boxes"
+                }
+            {% endif %}
             foreach cell [get_cells -quiet -hier -filter {amaranth.vivado.false_path == "TRUE"}] {
                 set_false_path -to $cell
             }
@@ -997,6 +1270,9 @@ class XilinxPlatform(TemplatedPlatform):
     def __init__(self, *, toolchain=None):
         super().__init__()
 
+        self._ooc_blocks = {}
+        self._ooc_plan   = None
+
         # Determine device family.
         device = self.device.lower()
         # Remove the prefix.
@@ -1096,7 +1372,13 @@ class XilinxPlatform(TemplatedPlatform):
     @property
     def file_templates(self):
         if self.toolchain == "Vivado":
-            return self._vivado_file_templates
+            templates = dict(self._vivado_file_templates)
+            for index, (module, block) in enumerate(self._ooc_blocks.items()):
+                prefix = f"{{{{name}}}}_ooc_{{{{platform._vivado_ooc_stem(name, {index})}}}}"
+                templates[f"{prefix}.v"] = self._vivado_ooc_verilog_template(index)
+                if block.constraints is not None:
+                    templates[f"{prefix}.xdc"] = self._vivado_ooc_xdc_template(index)
+            return templates
         if self.toolchain == "ISE":
             return self._ise_file_templates
         if self.toolchain == "Symbiflow":
@@ -1116,6 +1398,95 @@ class XilinxPlatform(TemplatedPlatform):
         if self.toolchain == "Xray":
             return self._xray_command_templates
         assert False
+
+    def add_ooc_block(self, module, *, files=(), constraints=None):
+        """Synthesize a module out of context (Vivado toolchain only).
+
+        The module is synthesized on its own, in a synthesis run with ``-mode out_of_context``,
+        into a design checkpoint. The runs of independent blocks execute in parallel; a block that
+        instantiates other blocks is synthesized after them, against their checkpoints. The rest
+        of the design is then synthesized against the checkpoints of the blocks it instantiates,
+        and implemented as a whole. Synthesis does not optimize across the boundary of a block.
+
+        For example, to synthesize the submodule ``cpu`` of the design ``top`` out of context:
+
+        .. code::
+
+            platform.add_ooc_block("top.cpu")
+            platform.build(Top())
+
+        Parameters
+        ----------
+        module : str
+            Name of the module: for a module defined by the design, the name it has in RTLIL
+            and in the Verilog emitted without out-of-context blocks; for example ``"top.cpu"``
+            for the submodule ``cpu`` of the design ``top``. Vivado cannot synthesize a module
+            with such a name on its own, so the module is renamed to ``{{name}}_ooc_{{block}}``,
+            for example ``top_ooc_cpu``; the names of its instances do not change. The module may
+            also be defined by Verilog or VHDL files added with :meth:`add_file`; in that case,
+            those files must be listed in ``files``, and the module keeps its name. A block may
+            instantiate other blocks.
+        files : iterable of str
+            Names of files added with :meth:`add_file` that are used only by this block. They
+            are read by the synthesis of this block and not by the synthesis of the rest of the
+            design. All other Verilog and VHDL files added with :meth:`add_file` are read by the
+            synthesis of every block.
+        constraints : str or None
+            XDC constraints for the synthesis of this block, such as ``create_clock`` commands
+            for its clock inputs. These constraints are not used in the implementation of the
+            design.
+        """
+        if self.toolchain != "Vivado":
+            raise NotImplementedError(f"Out-of-context synthesis is not supported by the "
+                                      f"{self.toolchain} toolchain")
+        if not isinstance(module, str) or not module:
+            raise TypeError(f"Module name must be a non-empty string, not {module!r}")
+        if re.search(r"\s", module):
+            raise ValueError(f"Module name {module!r} must not contain whitespace")
+        if module in self._ooc_blocks:
+            raise ValueError(f"Module {module!r} is already an out-of-context block")
+        if isinstance(files, str):
+            raise TypeError(f"Files must be an iterable of strings, not {files!r}")
+        files = list(files)
+        for filename in files:
+            if not isinstance(filename, str):
+                raise TypeError(f"File name must be a string, not {filename!r}")
+        if constraints is not None and not isinstance(constraints, str):
+            raise TypeError(f"Constraints must be a string or None, not {constraints!r}")
+        self._ooc_blocks[module] = _OOCBlock(module, files, constraints)
+
+    def _vivado_ooc_plan(self, rtlil_text, name):
+        # Splitting the design runs Yosys once per block; do it once per build, no matter how
+        # many templates use the result.
+        if self._ooc_plan is None or self._ooc_plan[:2] != (rtlil_text, name):
+            self._ooc_plan = (rtlil_text, name, _VivadoOOCPlan(self, rtlil_text, name))
+        return self._ooc_plan[2]
+
+    def _vivado_ooc_stem(self, name, module):
+        # The part of the file and run names that identifies a block. `module` is either the name
+        # of the block or its index.
+        if isinstance(module, int):
+            module = list(self._ooc_blocks)[module]
+        if module.startswith(f"{name}."):
+            module = module[len(name) + 1:]
+        return "".join(char if re.match(r"[A-Za-z0-9_]", char) else f"_{ord(char):02x}_"
+                       for char in module)
+
+    def _vivado_ooc_verilog_template(self, index):
+        return (f"{{% set module = platform._vivado_ooc_module({index}) %}}"
+                f"{{% set ooc = platform._vivado_ooc_plan(emit_rtlil(), name) %}}"
+                f"{{% if module in ooc.verilog %}}"
+                f"/* {{{{autogenerated}}}} */\n{{{{ooc.verilog[module]}}}}"
+                f"{{% else %}}"
+                f"/* {{{{autogenerated}}}} */\n/* {{{{module}}}} is defined by the files of the block. */"
+                f"{{% endif %}}")
+
+    def _vivado_ooc_xdc_template(self, index):
+        return (f"# {{{{autogenerated}}}}\n"
+                f"{{{{platform._ooc_blocks[platform._vivado_ooc_module({index})].constraints}}}}")
+
+    def _vivado_ooc_module(self, index):
+        return list(self._ooc_blocks)[index]
 
     def create_missing_domain(self, name):
         # Xilinx devices have a global write enable (GWE) signal that asserted during configuration

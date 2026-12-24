@@ -98,6 +98,7 @@ Platform integration changes
 
 .. currentmodule:: amaranth.vendor
 
+* Added: :meth:`XilinxPlatform.add_ooc_block` for synthesizing modules out of context with Vivado, with the ``ooc_jobs`` override.
 * Changed: the Gowin platform now uses ``nextpnr-himbaechel`` rather than ``nextpnr-gowin``.
 
 

@@ -1,0 +1,254 @@
+from amaranth.hdl import *
+from amaranth.build import *
+from amaranth.lib import io
+from amaranth.vendor import XilinxPlatform
+
+from .utils import *
+
+
+class MockXilinxPlatform(XilinxPlatform):
+    device      = "xc7a35t"
+    package     = "csg324"
+    speed       = "1"
+    default_clk = "clk"
+    resources   = [
+        Resource("clk", 0, Pins("E3", dir="i"), Clock(Period(MHz=100)), Attrs(IOSTANDARD="LVCMOS33")),
+        Resource("led", 0, Pins("H5", dir="o"), Attrs(IOSTANDARD="LVCMOS33")),
+    ]
+    connectors  = []
+
+
+class Counter(Elaboratable):
+    def __init__(self, step=1):
+        self.step = step
+        self.o    = Signal(8)
+
+    def elaborate(self, platform):
+        m = Module()
+        m.d.sync += self.o.eq(self.o + self.step)
+        return m
+
+
+class Outer(Elaboratable):
+    def __init__(self, inner_step=1):
+        self.inner_step = inner_step
+        self.o = Signal(8)
+
+    def elaborate(self, platform):
+        m = Module()
+        m.submodules.inner = inner = Counter(self.inner_step)
+        hand = Signal(8)
+        m.submodules.hand = Instance("handmade",
+            i_clk=ClockSignal(),
+            i_a=inner.o,
+            o_y=hand,
+        )
+        m.d.sync += self.o.eq(hand)
+        return m
+
+
+class Top(Elaboratable):
+    def __init__(self, inner_step=1, other_step=1):
+        self.inner_step = inner_step
+        self.other_step = other_step
+
+    def elaborate(self, platform):
+        m = Module()
+        m.submodules.outer = outer = Outer(self.inner_step)
+        m.submodules.other = other = Counter(self.other_step)
+        m.submodules.led = led = io.Buffer("o", platform.request("led", 0, dir="-"))
+        m.d.comb += led.o.eq(outer.o[7] ^ other.o[7])
+        return m
+
+
+HANDMADE_V = """
+module handmade(input clk, input [7:0] a, output reg [7:0] y);
+    always @(posedge clk) y <= a ^ 8'h5a;
+endmodule
+"""
+
+
+class XilinxOOCTestCase(FHDLTestCase):
+    def platform(self, *, blocks=(("top.outer", {}),), toolchain="Vivado"):
+        platform = MockXilinxPlatform(toolchain=toolchain)
+        platform.add_file("handmade.v", HANDMADE_V)
+        for module, kwargs in blocks:
+            platform.add_ooc_block(module, **kwargs)
+        return platform
+
+    def prepare(self, platform=None, elaboratable=None, **kwargs):
+        if platform is None:
+            platform = self.platform()
+        if elaboratable is None:
+            elaboratable = Top()
+        return platform.prepare(elaboratable, **kwargs)
+
+    def test_no_blocks(self):
+        plan = self.prepare(self.platform(blocks=()))
+        self.assertNotIn("amaranth_ooc", plan.files["top.tcl"])
+        self.assertNotIn("read_checkpoint", plan.files["top.tcl"])
+        self.assertIn("module \\top.outer ", plan.files["top.v"])
+        self.assertFalse(any("_ooc_" in filename for filename in plan.files))
+
+    def test_split(self):
+        plan = self.prepare()
+        self.assertIn("top_ooc_outer.v", plan.files)
+        self.assertNotIn("module \\top.outer ", plan.files["top.v"])
+        self.assertNotIn("module top_ooc_outer(", plan.files["top.v"])
+        self.assertNotIn("module \\top.outer.inner ", plan.files["top.v"])
+        self.assertIn("  top_ooc_outer outer (", plan.files["top.v"])
+        self.assertIn("module \\top.other ", plan.files["top.v"])
+        self.assertIn("module top_ooc_outer(", plan.files["top_ooc_outer.v"])
+        self.assertIn("module \\top.outer.inner ", plan.files["top_ooc_outer.v"])
+        self.assertNotIn("module \\top.other ", plan.files["top_ooc_outer.v"])
+        tcl = plan.files["top.tcl"]
+        self.assertIn('add_files "handmade.v"\n', tcl)
+        self.assertRegex(tcl,
+            r'amaranth_ooc_block "top.outer" "top_ooc_outer" \\\s+'
+            r'top_ooc_outer.dcp ooc_outer \\\s+'
+            r'\[list "handmade.v" "top_ooc_outer.v" \] \\\s+'
+            r'\[list \] \\\s+'
+            r'""\n')
+        self.assertIn("read_checkpoint top_ooc_outer.dcp\n", tcl)
+        self.assertLess(tcl.index("read_checkpoint top_ooc_outer.dcp"),
+                        tcl.index("synth_design -top top"))
+        self.assertIn("IS_BLACKBOX", tcl)
+
+    def test_nested(self):
+        plan = self.prepare(self.platform(blocks=[
+            ("top.outer", {}),
+            ("top.outer.inner", {}),
+        ]))
+        self.assertIn("module top_ooc_outer(", plan.files["top_ooc_outer.v"])
+        self.assertIn("  top_ooc_outer_2e_inner inner (", plan.files["top_ooc_outer.v"])
+        self.assertNotIn("module top_ooc_outer_2e_inner(", plan.files["top_ooc_outer.v"])
+        self.assertNotIn("module \\top.outer.inner ", plan.files["top_ooc_outer.v"])
+        self.assertIn("module top_ooc_outer_2e_inner(",
+                      plan.files["top_ooc_outer_2e_inner.v"])
+        tcl = plan.files["top.tcl"]
+        inner = tcl.index('amaranth_ooc_block "top.outer.inner"')
+        outer = tcl.index('amaranth_ooc_block "top.outer"')
+        self.assertLess(inner, tcl.index("amaranth_ooc_synthesize\n", inner))
+        self.assertLess(tcl.index("amaranth_ooc_synthesize\n", inner), outer)
+        self.assertRegex(tcl,
+            r'\[list "handmade.v" "top_ooc_outer.v" "top_ooc_outer_2e_inner.dcp" \]')
+        self.assertIn("read_checkpoint top_ooc_outer.dcp\n", tcl)
+        self.assertIn("read_checkpoint top_ooc_outer_2e_inner.dcp\n", tcl)
+
+    def test_file_block(self):
+        plan = self.prepare(self.platform(blocks=[
+            ("top.outer", {}),
+            ("handmade", {"files": ["handmade.v"]}),
+        ]))
+        tcl = plan.files["top.tcl"]
+        self.assertNotIn('add_files "handmade.v"\n', tcl)
+        self.assertRegex(tcl,
+            r'amaranth_ooc_block "handmade" "handmade" \\\s+'
+            r'top_ooc_handmade.dcp ooc_handmade \\\s+'
+            r'\[list "handmade.v" \] \\')
+        self.assertRegex(tcl,
+            r'\[list "top_ooc_outer.v" "top_ooc_handmade.dcp" \]')
+
+    def test_constraints(self):
+        plan = self.prepare(self.platform(blocks=[
+            ("top.outer", {"constraints": "create_clock -period 10 [get_ports clk]"}),
+        ]))
+        self.assertIn("create_clock -period 10 [get_ports clk]",
+                      plan.files["top_ooc_outer.xdc"])
+        self.assertIn('[list "top_ooc_outer.xdc" ]', plan.files["top.tcl"])
+
+    def test_jobs(self):
+        plan = self.prepare(ooc_jobs="2")
+        self.assertIn('set ooc_jobs "2"\n', plan.files["top.tcl"])
+
+    def test_synth_design_opts(self):
+        plan = self.prepare(synth_design_opts="-flatten_hierarchy none")
+        self.assertRegex(plan.files["top.tcl"],
+            r'amaranth_ooc_block "top.outer" (.+\n){4}\s+"-flatten_hierarchy none"\n')
+
+    def test_wrong_toolchain(self):
+        with self.assertRaisesRegex(NotImplementedError,
+                r"^Out-of-context synthesis is not supported by the ISE toolchain$"):
+            self.platform(toolchain="ISE")
+
+    def test_wrong_module(self):
+        platform = MockXilinxPlatform()
+        with self.assertRaisesRegex(TypeError,
+                r"^Module name must be a non-empty string, not 1$"):
+            platform.add_ooc_block(1)
+        with self.assertRaisesRegex(TypeError,
+                r"^Module name must be a non-empty string, not ''$"):
+            platform.add_ooc_block("")
+        with self.assertRaisesRegex(ValueError,
+                r"^Module name 'a b' must not contain whitespace$"):
+            platform.add_ooc_block("a b")
+
+    def test_wrong_duplicate(self):
+        platform = MockXilinxPlatform()
+        platform.add_ooc_block("top.outer")
+        with self.assertRaisesRegex(ValueError,
+                r"^Module 'top.outer' is already an out-of-context block$"):
+            platform.add_ooc_block("top.outer")
+
+    def test_wrong_files(self):
+        platform = MockXilinxPlatform()
+        with self.assertRaisesRegex(TypeError,
+                r"^Files must be an iterable of strings, not 'a.v'$"):
+            platform.add_ooc_block("top.outer", files="a.v")
+        with self.assertRaisesRegex(TypeError,
+                r"^File name must be a string, not 1$"):
+            platform.add_ooc_block("top.outer", files=[1])
+
+    def test_wrong_constraints(self):
+        platform = MockXilinxPlatform()
+        with self.assertRaisesRegex(TypeError,
+                r"^Constraints must be a string or None, not 1$"):
+            platform.add_ooc_block("top.outer", constraints=1)
+
+    def test_wrong_top(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'top' is the top-level module of the design$"):
+            self.prepare(self.platform(blocks=[("top", {})]))
+
+    def test_wrong_undefined(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'handmade' is not defined by the design, and no files "
+                r"defining it were given$"):
+            self.prepare(self.platform(blocks=[("handmade", {})]))
+
+    def test_wrong_not_instantiated(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'nowhere' is not instantiated in the design$"):
+            self.prepare(self.platform(blocks=[("nowhere", {"files": ["handmade.v"]})]))
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'top.missing' is not defined by the design, and no "
+                r"files defining it were given$"):
+            self.prepare(self.platform(blocks=[("top.missing", {})]))
+
+    def test_wrong_file_not_added(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^File 'nope.v' of out-of-context block 'top.outer' has not been added to "
+                r"the platform$"):
+            self.prepare(self.platform(blocks=[("top.outer", {"files": ["nope.v"]})]))
+
+    def test_wrong_file_shared(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^File 'handmade.v' is used by out-of-context blocks 'top.outer' and "
+                r"'handmade'$"):
+            self.prepare(self.platform(blocks=[
+                ("top.outer", {"files": ["handmade.v"]}),
+                ("handmade", {"files": ["handmade.v"]}),
+            ]))
+
+    def test_wrong_rename(self):
+        platform = self.platform(blocks=[("top.outer", {})])
+        platform.add_file("collide.v", "module top_ooc_outer(); endmodule")
+        class Collide(Top):
+            def elaborate(self, platform):
+                m = super().elaborate(platform)
+                m.submodules.collide = Instance("top_ooc_outer")
+                return m
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'top.outer' cannot be renamed to 'top_ooc_outer', since a "
+                r"module with that name exists$"):
+            self.prepare(platform, elaboratable=Collide())
