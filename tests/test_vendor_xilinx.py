@@ -171,6 +171,9 @@ class XilinxOOCTestCase(FHDLTestCase):
             position = tcl.index(step, position) + len(step)
         # Each black box is looked up again by name before its checkpoint is read, since reading
         # a checkpoint into a cell invalidates the cell objects found before.
+        # The time each block took to synthesize is logged next to the cache lines.
+        self.assertIn('puts "Amaranth: out-of-context block $module: synthesized in $elapsed"\n',
+                      tcl)
         self.assertIn("set cell [get_property NAME [lindex $cells 0]]\n", tcl)
         self.assertIn("read_checkpoint -cell $cell $dcp\n", tcl)
 
