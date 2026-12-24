@@ -155,6 +155,7 @@ class XilinxOOCTestCase(FHDLTestCase):
             r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
             r'top_ooc_handmade.dcp ooc_handmade \\\s+'
             r'\[list "handmade.v" \] \\')
+        self.assertNotIn("top_ooc_handmade.v", plan.files)
         self.assertRegex(tcl,
             r'\[list "top_ooc_outer.v" "top_ooc_handmade.dcp" \]')
 
@@ -271,8 +272,7 @@ class XilinxOOCTestCase(FHDLTestCase):
                 r"^Out-of-context block 'nowhere' is not instantiated in the design$"):
             self.prepare(self.platform(blocks=[("nowhere", {"files": ["handmade.v"]})]))
         with self.assertRaisesRegex(ValueError,
-                r"^Out-of-context block 'top.missing' is not defined by the design, and no "
-                r"files defining it were given$"):
+                r"^Out-of-context block 'top.missing' is not defined by the design$"):
             self.prepare(self.platform(blocks=[("top.missing", {})]))
 
     def test_wrong_file_not_added(self):
@@ -302,3 +302,17 @@ class XilinxOOCTestCase(FHDLTestCase):
                 r"^Out-of-context block 'top.outer' cannot be renamed to 'top_ooc_outer', since a "
                 r"module with that name exists$"):
             self.prepare(platform, elaboratable=Collide())
+
+    def test_wrong_stem(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context blocks 'top.handmade' and 'handmade' would both use the file "
+                r"name prefix top_ooc_handmade$"):
+            self.prepare(self.platform(blocks=[
+                ("top.handmade", {}),
+                ("handmade", {"files": ["handmade.v"]}),
+            ]))
+
+    def test_wrong_undefined_in_design(self):
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'top.missing' is not defined by the design$"):
+            self.prepare(self.platform(blocks=[("top.missing", {"files": ["handmade.v"]})]))
