@@ -997,6 +997,8 @@ class XilinxPlatform(TemplatedPlatform):
         * ``{{name}}_timing.rpt``: Vivado report.
         * ``{{name}}_power.rpt``: Vivado report.
         * ``{{name}}_route.dcp``: Vivado design checkpoint.
+        * ``{{name}}_synth.dcp``: Vivado design checkpoint of the top-level design, synthesized
+          against the stubs of out-of-context blocks.
         * ``{{name}}_ooc_{{block}}.dcp``: Vivado design checkpoint of an out-of-context block.
         * ``{{name}}_ooc_{{block}}_stub.v``: black box stub of an out-of-context block.
         * ``{{name}}.bit``: binary bitstream with metadata.
@@ -1138,6 +1140,7 @@ class XilinxPlatform(TemplatedPlatform):
                 set ooc_cache_dir {{get_override("ooc_cache_dir")|default("")|tcl_quote}}
                 set ooc_jobs {{get_override("ooc_jobs")|default("")|tcl_quote}}
                 set ooc_version [version -short]
+                set ooc_constrset [current_fileset -constrset]
                 set ooc_pending [list]
                 set ooc_running [list]
                 proc amaranth_ooc_entry {key} {
@@ -1232,23 +1235,9 @@ class XilinxPlatform(TemplatedPlatform):
                     }
                     set ooc_running [list]
                 }
-                proc amaranth_ooc_fill {module ref dcp} {
-                    # Reading a checkpoint into a cell changes the netlist, so the black boxes left
-                    # are looked up again by name after each one.
-                    set filled [list]
-                    while {1} {
-                        set cells [get_cells -quiet -hierarchical -filter "IS_BLACKBOX && REF_NAME == \"$ref\""]
-                        if {[llength $cells] == 0} {
-                            break
-                        }
-                        set cell [get_property NAME [lindex $cells 0]]
-                        if {$cell in $filled} {
-                            error "Out-of-context block $module: cell $cell is a black box after reading $dcp"
-                        }
-                        read_checkpoint -cell $cell $dcp
-                        lappend filled $cell
-                    }
-                    puts "Amaranth: out-of-context block $module: placed into [llength $filled] cells"
+                proc amaranth_ooc_placed {module ref} {
+                    set cells [get_cells -quiet -hierarchical -filter "REF_NAME == \"$ref\""]
+                    puts "Amaranth: out-of-context block $module: placed into [llength $cells] cells"
                 }
                 {% for level in ooc.levels %}
                     {% if not loop.first %}
@@ -1265,21 +1254,34 @@ class XilinxPlatform(TemplatedPlatform):
                     {% endfor %}
                     amaranth_ooc_launch
                     {% if loop.first %}
+                        # Constraints that name cells inside of the blocks find no objects while
+                        # the top-level design is synthesized against their stubs; they apply
+                        # once the design is linked, which reports them if they still find none.
+                        set_msg_config -id {Vivado 12-4739} -new_severity WARNING
                         synth_design -top {{name}} {{get_override("synth_design_opts")}}
+                        reset_msg_config -id {Vivado 12-4739} -default_severity
                     {% endif %}
                 {% endfor %}
                 amaranth_ooc_wait
+                # Link the synthesized top-level design with the checkpoints of all blocks at once:
+                # each black box cell is resolved by the checkpoint whose top module it
+                # instantiates, and the constraint files of the design are applied to the linked
+                # design. The constraint set is named, since the runs of the blocks have created
+                # constraint sets of their own.
+                write_checkpoint -force {{name}}_synth.dcp
+                close_design
+                read_checkpoint {{name}}_synth.dcp
                 {% for module in ooc.fill_order %}
-                    amaranth_ooc_fill {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}} {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}.dcp
+                    read_checkpoint {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}.dcp
+                {% endfor %}
+                link_design -top {{name}} -part {{platform._part}} -constrset $ooc_constrset
+                {% for module in ooc.fill_order %}
+                    amaranth_ooc_placed {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}}
                 {% endfor %}
                 set black_boxes [get_cells -quiet -hierarchical -filter IS_BLACKBOX]
                 if {[llength $black_boxes] != 0} {
                     error "Black boxes are left after reading out-of-context checkpoints: $black_boxes"
                 }
-                read_xdc {{name}}.xdc
-                {% for file in platform.iter_files(".xdc") %}
-                read_xdc {{file|tcl_quote}}
-                {% endfor %}
             {% else %}
             synth_design -top {{name}} {{get_override("synth_design_opts")}}
             {% endif %}
@@ -1837,21 +1839,24 @@ class XilinxPlatform(TemplatedPlatform):
         """Synthesize a module out of context (Vivado toolchain only).
 
         The module is synthesized on its own, in a synthesis run with ``-mode out_of_context``,
-        into a design checkpoint. Each block has a black box stub, ``{{name}}_ooc_{{block}}_stub.v``,
-        which declares its ports: for a block defined by the design, or a block defined by files
-        that the design instantiates with :class:`Instance`, the ports the design connects; for a
-        block defined by Verilog or SystemVerilog files that only other blocks defined by files
-        instantiate, the ports its files declare, read by Yosys with the default values of its
-        parameters. The rest of the design, and every block that instantiates a block, is
-        synthesized against its stub, at the same time as the block itself. If the ports of a
-        block defined by files cannot be determined (because one of its files is a VHDL file, or
-        Yosys cannot read them, for example because they include other files), a warning is
-        emitted, the block is synthesized first, and the blocks instantiating it are synthesized
-        against its checkpoint.
-        Once all synthesis has finished, each checkpoint is placed into the black box cells of its
-        instances with ``read_checkpoint -cell``, the constraint files of the design are read once
-        more to apply the constraints that name cells inside of the blocks, and the design is
-        implemented as a whole. Synthesis does not optimize across the boundary of a block.
+        into a design checkpoint. Each block whose ports are known has a black box stub,
+        ``{{name}}_ooc_{{block}}_stub.v``, which declares them: for a block defined by the design,
+        or a block defined by files that the design instantiates with :class:`Instance`, the ports
+        the design connects; for a block defined by Verilog or SystemVerilog files that only other
+        blocks defined by files instantiate, the ports its files declare, read by Yosys with the
+        default values of its parameters. The rest of the design, and every block that
+        instantiates a block with a stub, is synthesized against the stub, at the same time as the
+        block itself. If the ports of a block defined by files cannot be determined (because one
+        of its files is a VHDL file, or Yosys cannot read them, for example because they include
+        other files), a warning is emitted, the block is synthesized first, and the blocks
+        instantiating it are synthesized against its checkpoint.
+
+        Once all synthesis has finished, the synthesized top-level design is written to
+        ``{{name}}_synth.dcp`` and linked with the checkpoints of all blocks in one
+        ``link_design``, which places each checkpoint into the black box cells of its instances and
+        applies the constraint files of the design to the linked design, including the constraints
+        that name cells inside of the blocks. The design is then implemented as a whole. Synthesis
+        does not optimize across the boundary of a block.
 
         A block defined by files that the design instantiates must be instantiated without
         parameters, since it is synthesized once with the default values of its parameters, and

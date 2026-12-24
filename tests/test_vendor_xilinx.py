@@ -143,39 +143,44 @@ class XilinxOOCTestCase(FHDLTestCase):
             r'\[list \] \\\s+'
             r'""\n')
         # The top-level design is synthesized against the stub of the block while the block is
-        # synthesized, and the block is placed into its cell afterwards.
+        # synthesized, and is linked with the checkpoint of the block afterwards.
         self.assertEqual(plan.files["top_ooc_outer_stub.v"].split("\n", 1)[1],
             "(* black_box *)\n"
             "module top_ooc_outer(clk, o);\n"
             "  input clk;\n"
             "  output [7:0] o;\n"
             "endmodule\n")
-        self.assertNotIn("read_checkpoint top_ooc_outer.dcp", tcl)
         self.assertNotIn("amaranth_ooc_wait\n", tcl[:tcl.index("synth_design -top top")])
+        self.assertNotIn("read_checkpoint -cell", tcl)
         steps = [
             "add_files top.v\n",
             "add_files top_ooc_outer_stub.v\n",
             "read_xdc top.xdc\n",
+            "set ooc_constrset [current_fileset -constrset]\n",
             'amaranth_ooc_block "top.outer"',
             "amaranth_ooc_launch\n",
+            "set_msg_config -id {Vivado 12-4739} -new_severity WARNING\n",
             "synth_design -top top \n",
+            "reset_msg_config -id {Vivado 12-4739} -default_severity\n",
             "amaranth_ooc_wait\n",
-            'amaranth_ooc_fill "top.outer" "top_ooc_outer" top_ooc_outer.dcp\n',
+            "write_checkpoint -force top_synth.dcp\n",
+            "close_design\n",
+            "read_checkpoint top_synth.dcp\n",
+            "read_checkpoint top_ooc_outer.dcp\n",
+            "link_design -top top -part xc7a35tcsg324-1 -constrset $ooc_constrset\n",
+            'amaranth_ooc_placed "top.outer" "top_ooc_outer"\n',
             "IS_BLACKBOX]\n",
-            "read_xdc top.xdc\n",
             "amaranth.vivado.false_path ==",
             "(script_after_synth placeholder)",
         ]
         position = 0
         for step in steps:
             position = tcl.index(step, position) + len(step)
-        # Each black box is looked up again by name before its checkpoint is read, since reading
-        # a checkpoint into a cell invalidates the cell objects found before.
+        # The constraint files of the project are applied by `link_design`, not read again.
+        self.assertEqual(tcl.count("read_xdc top.xdc\n"), 1)
         # The time each block took to synthesize is logged next to the cache lines.
         self.assertIn('puts "Amaranth: out-of-context block $module: synthesized in $elapsed"\n',
                       tcl)
-        self.assertIn("set cell [get_property NAME [lindex $cells 0]]\n", tcl)
-        self.assertIn("read_checkpoint -cell $cell $dcp\n", tcl)
 
     def test_nested(self):
         plan = self.prepare(self.platform(blocks=[
@@ -197,9 +202,11 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertLess(tcl.index('amaranth_ooc_block "top.outer.inner"'),
                         tcl.index("amaranth_ooc_launch\n"))
         self.assertNotIn("add_files top_ooc_outer_2e_inner_stub.v\n", tcl)
-        # The outer block is placed into its cell before the inner block.
-        self.assertLess(tcl.index('amaranth_ooc_fill "top.outer" '),
-                        tcl.index('amaranth_ooc_fill "top.outer.inner" '))
+        # Both checkpoints are linked with the top-level design at once.
+        link = tcl.index("link_design ")
+        self.assertLess(tcl.index("read_checkpoint top_ooc_outer.dcp\n"), link)
+        self.assertLess(tcl.index("read_checkpoint top_ooc_outer_2e_inner.dcp\n"), link)
+        self.assertLess(link, tcl.index('amaranth_ooc_placed "top.outer.inner" '))
 
     def test_file_block(self):
         plan = self.prepare(self.platform(blocks=[
@@ -265,9 +272,9 @@ class XilinxOOCTestCase(FHDLTestCase):
             "amaranth_ooc_launch\n",
             "synth_design -top top \n",
             "amaranth_ooc_wait\n",
-            'amaranth_ooc_fill "top.outer" ',
-            'amaranth_ooc_fill "handmade" ',
-            'amaranth_ooc_fill "leaf" ',
+            'amaranth_ooc_placed "top.outer" ',
+            'amaranth_ooc_placed "handmade" ',
+            'amaranth_ooc_placed "leaf" ',
         ]
         position = 0
         for step in steps:
@@ -296,8 +303,8 @@ class XilinxOOCTestCase(FHDLTestCase):
             'amaranth_ooc_block "handmade"',
             "amaranth_ooc_launch\n",
             "amaranth_ooc_wait\n",
-            'amaranth_ooc_fill "handmade" ',
-            'amaranth_ooc_fill "leaf" ',
+            'amaranth_ooc_placed "handmade" ',
+            'amaranth_ooc_placed "leaf" ',
         ]
         position = 0
         for step in steps:
@@ -360,9 +367,11 @@ class XilinxOOCTestCase(FHDLTestCase):
         platform = self.platform()
         platform.add_file("extra.xdc", "set_false_path -to [get_cells outer/inner/o_reg*]")
         tcl = self.prepare(platform).files["top.tcl"]
-        fill = tcl.index("amaranth_ooc_fill ")
-        self.assertIn('read_xdc top.xdc\nread_xdc "extra.xdc"\n', tcl[:fill])
-        self.assertIn('read_xdc top.xdc\n    read_xdc "extra.xdc"\n', tcl[fill:])
+        # The constraint files are read into the project once, and `link_design` applies them
+        # to the linked design, in which the cells inside of the blocks exist.
+        link = tcl.index("link_design ")
+        self.assertIn('read_xdc top.xdc\nread_xdc "extra.xdc"\n', tcl[:link])
+        self.assertNotIn("read_xdc", tcl[link:])
 
     def test_stub_identifiers(self):
         from amaranth.vendor._xilinx import _verilog_stub
