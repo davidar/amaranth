@@ -279,6 +279,39 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertEqual(len(matches), 1)
         return re.findall(r'"([^"]+)"', matches[0])
 
+    def test_key_src_attrs(self):
+        blocks = [("top.outer", {}), ("handmade", {"files": ["handmade.v"]})]
+        def plan_with(handmade):
+            platform = self.platform(blocks=blocks)
+            platform.extra_files["handmade.v"] = handmade
+            return self.prepare(platform)
+        generated = (
+            '(* src = "{path}:{line}" *)\n'
+            'module handmade(input clk, input [7:0] a, output reg [7:0] y);\n'
+            '  (* src = "{path}:{line}" *)\n'
+            '  always @(posedge clk) y <= (* src = "{path}:{line}" *) a ^ 8\'h5a;\n'
+            '  /* src = "{path}:{line}" */\n'
+            'endmodule\n')
+        reference = plan_with(generated.format(path="a/gen.py", line=10))
+        # Generated files that differ in their `src` attributes only.
+        moved = plan_with(generated.format(path="b/gen.py", line=12))
+        self.assertEqual(self.key(moved, "handmade"), self.key(reference, "handmade"))
+        self.assertEqual(self.key(moved, "top.outer"), self.key(reference, "top.outer"))
+        # Other attributes count.
+        keep = plan_with(generated.format(path="a/gen.py", line=10)
+                         .replace("(* src", "(* keep = 1 *) (* src", 1))
+        self.assertNotEqual(self.key(keep, "handmade"), self.key(reference, "handmade"))
+
+    def test_key_source_location(self):
+        # The same design, elaborated from Python source at different line numbers.
+        def plan_with(padding):
+            scope = {}
+            exec(compile("\n" * padding + "class Moved(Top): pass\n", "moved.py", "exec"),
+                 globals(), scope)
+            return self.prepare(elaboratable=scope["Moved"]())
+        self.assertEqual(self.key(plan_with(1), "top.outer"),
+                         self.key(plan_with(100), "top.outer"))
+
     def test_shared_files(self):
         platform = self.platform(blocks=[("top.outer", {}), ("top.other", {})])
         platform.extra_files["handmade.v"] = HANDMADE_V.replace(

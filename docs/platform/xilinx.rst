@@ -27,7 +27,7 @@ A part is named with :meth:`XilinxPlatform.add_ooc_block`, by the name its modul
 
 The following overrides apply:
 
-* ``ooc_cache_dir`` names a directory in which checkpoints are cached. Each checkpoint is stored under a key covering every input of its synthesis and nothing else: a change to a file that a part does not read leaves its key unchanged, and the Vivado log has a line for each part saying whether its checkpoint was found. Without this override, every part is synthesized on every build.
+* ``ooc_cache_dir`` names a directory in which checkpoints are cached. Each checkpoint is stored under a key covering every input of its synthesis and nothing else: a change to a file that a part does not read, or to the ``src`` attributes of a Verilog file, leaves its key unchanged, and the Vivado log has a line for each part saying whether its checkpoint was found. Without this override, every part is synthesized on every build.
 * ``ooc_jobs`` limits the number of synthesis runs that execute at once. By default, all runs that can execute at once do.
 
 Vivado cannot synthesize a module with an escaped name such as ``\top.cpu`` on its own, so a part defined by the design is renamed to ``{{name}}_ooc_{{part}}`` in the generated Verilog, for example ``top_ooc_cpu`` or ``top_ooc_cpu_2e_fpu``. The names of its instances do not change, so hierarchical paths in constraints stay valid. A part defined by files keeps its name.
