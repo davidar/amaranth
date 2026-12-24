@@ -979,7 +979,7 @@ class XilinxPlatform(TemplatedPlatform):
         * ``ooc_cache_dir``: names a directory in which the checkpoints of out-of-context blocks
           are cached; see :meth:`add_ooc_block`.
         * ``ooc_jobs``: sets the maximum number of out-of-context synthesis runs that execute at
-          once; by default, all runs that can execute at once do.
+          once; by default, the number of processors of the machine running Vivado.
 
     Build products:
         * ``{{name}}.log``: Vivado log.
@@ -1169,13 +1169,31 @@ class XilinxPlatform(TemplatedPlatform):
                         -value "-mode out_of_context $opts" -objects [get_runs $run]
                     lappend ooc_pending [list $run $module $top $key $dcp]
                 }
+                proc amaranth_ooc_processors {} {
+                    global env
+                    if {[info exists env(NUMBER_OF_PROCESSORS)]} {
+                        return $env(NUMBER_OF_PROCESSORS)
+                    }
+                    if {![catch {exec getconf _NPROCESSORS_ONLN} count]} {
+                        return $count
+                    }
+                    return 0
+                }
                 proc amaranth_ooc_launch {} {
                     global ooc_jobs ooc_pending ooc_running
                     if {[llength $ooc_pending] == 0} {
                         return
                     }
                     set runs [lmap entry $ooc_pending {lindex $entry 0}]
-                    set jobs [expr {$ooc_jobs eq "" ? [llength $runs] : $ooc_jobs}]
+                    set jobs $ooc_jobs
+                    if {$jobs eq ""} {
+                        set jobs [llength $runs]
+                        set processors [amaranth_ooc_processors]
+                        if {[string is integer -strict $processors] && $processors > 0 &&
+                                $processors < $jobs} {
+                            set jobs $processors
+                        }
+                    }
                     launch_runs $runs -jobs $jobs
                     lappend ooc_running {*}$ooc_pending
                     set ooc_pending [list]

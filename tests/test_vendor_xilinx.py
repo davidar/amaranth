@@ -417,6 +417,11 @@ class XilinxOOCTestCase(FHDLTestCase):
         tcl = plan.files["top.tcl"]
         self.assertIn('set ooc_cache_dir "/cache/dir"\n', tcl)
         self.assertIn('set ooc_jobs "2"\n', tcl)
+        # Without the override, at most as many runs as there are processors execute at once.
+        tcl = self.prepare().files["top.tcl"]
+        self.assertIn('set ooc_jobs ""\n', tcl)
+        self.assertIn("exec getconf _NPROCESSORS_ONLN", tcl)
+        self.assertIn("set jobs $processors\n", tcl)
 
     def test_synth_design_opts(self):
         plan = self.prepare(synth_design_opts="-flatten_hierarchy none")
