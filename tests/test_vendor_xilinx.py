@@ -70,6 +70,28 @@ endmodule
 """
 
 
+HANDMADE_NESTED_V = """
+// This module wraps `leaf`.
+module handmade(input clk, input [7:0] a, output [7:0] y);
+    leaf u_leaf(.clk(clk), .a(a), .y(y));
+endmodule
+"""
+
+HANDMADE_COMMENT_V = """
+// This module could instantiate `leaf`, but does not.
+module handmade(input clk, input [7:0] a, output reg [7:0] y);
+    /* leaf u_leaf(.clk(clk), .a(a), .y(y)); */
+    always @(posedge clk) y <= a;
+endmodule
+"""
+
+LEAF_V = """
+module leaf(input clk, input [7:0] a, output reg [7:0] y);
+    always @(posedge clk) y <= a ^ 8'h5a;
+endmodule
+"""
+
+
 class XilinxOOCTestCase(FHDLTestCase):
     def platform(self, *, blocks=(("top.outer", {}),), toolchain="Vivado"):
         platform = MockXilinxPlatform(toolchain=toolchain)
@@ -158,6 +180,55 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertNotIn("top_ooc_handmade.v", plan.files)
         self.assertRegex(tcl,
             r'\[list "top_ooc_outer.v" "top_ooc_handmade.dcp" \]')
+
+    def nested_file_platform(self, handmade=HANDMADE_NESTED_V, leaf=LEAF_V):
+        platform = self.platform(blocks=[
+            ("top.outer", {}),
+            ("handmade", {"files": ["handmade.v"]}),
+            ("leaf", {"files": ["leaf.v"]}),
+        ])
+        platform.extra_files["handmade.v"] = handmade
+        platform.add_file("leaf.v", leaf)
+        return platform
+
+    def test_nested_file_block(self):
+        plan = self.prepare(self.nested_file_platform())
+        tcl = plan.files["top.tcl"]
+        self.assertNotIn('add_files "leaf.v"\n', tcl)
+        self.assertRegex(tcl,
+            r'amaranth_ooc_block "leaf" "leaf" \\\s+[0-9a-f]{64} \\\s+'
+            r'top_ooc_leaf.dcp ooc_leaf \\\s+'
+            r'\[list "leaf.v" \] \\')
+        self.assertRegex(tcl,
+            r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
+            r'top_ooc_handmade.dcp ooc_handmade \\\s+'
+            r'\[list "handmade.v" "top_ooc_leaf.dcp" \] \\')
+        leaf     = tcl.index('amaranth_ooc_block "leaf"')
+        handmade = tcl.index('amaranth_ooc_block "handmade"')
+        self.assertLess(tcl.index("amaranth_ooc_synthesize\n", leaf), handmade)
+        self.assertIn("read_checkpoint top_ooc_leaf.dcp\n", tcl)
+
+    def test_nested_file_block_comment(self):
+        # A module name mentioned only in a comment is not an instance.
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'leaf' is not instantiated in the design$"):
+            self.prepare(self.nested_file_platform(handmade=HANDMADE_COMMENT_V))
+
+    def test_nested_file_block_key(self):
+        reference = self.prepare(self.nested_file_platform())
+        changed = self.prepare(self.nested_file_platform(leaf=LEAF_V + "// changed\n"))
+        self.assertNotEqual(self.key(changed, "leaf"), self.key(reference, "leaf"))
+        self.assertNotEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
+        self.assertNotEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
+
+    def test_wrong_nested_file_block_cycle(self):
+        platform = self.nested_file_platform(
+            leaf=LEAF_V.replace("always @(posedge clk) y <= a ^ 8'h5a;",
+                                "handmade u_back(.clk(clk), .a(a), .y(y));"))
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context blocks instantiate each other: "
+                r"'handmade' -> 'leaf' -> 'handmade'$"):
+            self.prepare(platform)
 
     def test_constraints(self):
         plan = self.prepare(self.platform(blocks=[

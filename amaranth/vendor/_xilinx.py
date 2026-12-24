@@ -476,6 +476,27 @@ def _split_rtlil(rtlil_text):
     return "".join(preamble), modules
 
 
+def _hdl_identifiers(filename, text):
+    # Collect the identifiers in a Verilog, SystemVerilog, or VHDL source file, outside of comments.
+    # String literals are kept, so that the result errs on the side of including a name.
+    if filename.endswith((".vhd", ".vhdl")):
+        token_re = r'--[^\n]*|/\*.*?\*/|"(?:[^"\n])*"?|([A-Za-z][A-Za-z0-9_]*)|\\([^\\\n]*)\\?'
+        fold = str.lower
+    else:
+        token_re = r'//[^\n]*|/\*.*?(?:\*/|$)|"(?:[^"\\\n]|\\.)*"?|' \
+                   r'([A-Za-z_][A-Za-z0-9_$]*)|\\(\S+)'
+        fold = lambda identifier: identifier
+    identifiers = set()
+    for match in re.finditer(token_re, text, re.DOTALL):
+        identifier = match.group(1) or match.group(2)
+        if identifier:
+            identifiers.add(fold(identifier))
+        elif match.group(0).startswith('"'):
+            identifiers.update(fold(identifier) for identifier in
+                               re.findall(r"[A-Za-z_][A-Za-z0-9_$]*", match.group(0)))
+    return identifiers
+
+
 class _VivadoOOCPlan:
     """The out-of-context blocks of a design: the Verilog source of the top-level design and of
     each block, the blocks instantiated directly by each of them, and the order in which the blocks
@@ -509,9 +530,6 @@ class _VivadoOOCPlan:
             if not blocks[module].files:
                 raise ValueError(f"Out-of-context block {module!r} is not defined by the design, "
                                  f"and no files defining it were given")
-            if rtlil_name not in all_cell_types:
-                raise ValueError(f"Out-of-context block {module!r} is not instantiated in the "
-                                 f"design")
 
         owned_files = {}
         for module, block in blocks.items():
@@ -524,6 +542,22 @@ class _VivadoOOCPlan:
                                      f"{owned_files[filename]!r} and {module!r}")
                 owned_files[filename] = module
         self.owned_files = owned_files
+
+        # A block instantiates the blocks defined by files whose module names are mentioned by its
+        # own files. This is how a block defined by files contains other such blocks.
+        file_blocks = [module for module in blocks if f"\\{module}" not in modules]
+        identifiers = {filename: _hdl_identifiers(filename, platform.extra_files[filename])
+                       for filename in owned_files}
+        def mentions(filename, module):
+            if filename.endswith((".vhd", ".vhdl")):
+                module = module.lower()
+            return module in identifiers[filename]
+        file_children = {
+            module: [child for child in file_blocks
+                     if child != module and any(mentions(filename, child)
+                                                for filename in block.files)]
+            for module, block in blocks.items()
+        }
 
         # Collect the modules a part of the design consists of, and the blocks it instantiates;
         # the traversal stops at the blocks, which are separate parts.
@@ -590,6 +624,9 @@ class _VivadoOOCPlan:
                 self.verilog[module] = convert(contents)
             else:
                 self.children[module] = []
+            for child in file_children[module]:
+                if child not in self.children[module]:
+                    self.children[module].append(child)
 
         reachable = set()
         def reach(module):
@@ -609,9 +646,14 @@ class _VivadoOOCPlan:
         # the synthesis of the top-level design reads the checkpoints of all blocks.
         self.levels = []
         level_of = {}
-        def level(module):
+        def level(module, path=()):
+            if module in path:
+                cycle = path[path.index(module):] + (module,)
+                raise ValueError(f"Out-of-context blocks instantiate each other: "
+                                 f"{' -> '.join(map(repr, cycle))}")
             if module not in level_of:
-                level_of[module] = 1 + max(map(level, self.children[module]), default=-1)
+                level_of[module] = 1 + max((level(child, path + (module,))
+                                            for child in self.children[module]), default=-1)
             return level_of[module]
         for module in blocks:
             index = level(module)
@@ -1505,7 +1547,10 @@ class XilinxPlatform(TemplatedPlatform):
             for example ``top_ooc_cpu``; the names of its instances do not change. The module may
             also be defined by Verilog or VHDL files added with :meth:`add_file`; in that case,
             those files must be listed in ``files``, and the module keeps its name. A block may
-            instantiate other blocks.
+            instantiate other blocks. A block defined by files instantiates another block defined
+            by files if its own files mention the module name of the other block outside of
+            comments; the inner block is synthesized first, and the outer block is synthesized
+            against its checkpoint.
         files : iterable of str
             Names of files added with :meth:`add_file` that are used only by this block. They
             are read by the synthesis of this block and not by the synthesis of the rest of the

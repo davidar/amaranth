@@ -15,13 +15,14 @@ Out-of-context synthesis
 
 With the Vivado toolchain, parts of a large design can be synthesized out of context: each part is synthesized on its own into a design checkpoint, and the rest of the design is synthesized against the checkpoints. Independent parts are synthesized in parallel, and an unchanged part can be taken from a cache instead of being synthesized again.
 
-A part is named with :meth:`XilinxPlatform.add_ooc_block`, by the name its module has in the Verilog that Amaranth emits; for example, ``"top.cpu"`` is the submodule ``cpu`` of the design ``top``. A module defined by Verilog or VHDL files added with :meth:`~amaranth.build.plat.Platform.add_file` may be named too, together with those files. Parts may be nested.
+A part is named with :meth:`XilinxPlatform.add_ooc_block`, by the name its module has in the Verilog that Amaranth emits; for example, ``"top.cpu"`` is the submodule ``cpu`` of the design ``top``. A module defined by Verilog or VHDL files added with :meth:`~amaranth.build.plat.Platform.add_file` may be named too, together with those files. Parts may be nested: a part defined by the design contains the parts it instantiates, and a part defined by files contains the parts defined by files whose module names its own files mention outside of comments.
 
 .. code::
 
     platform.add_ooc_block("top.cpu")
     platform.add_ooc_block("top.cpu.fpu", constraints="create_clock -period 10 [get_ports clk]")
     platform.add_ooc_block("vendor_core", files=["vendor_core.v"])
+    platform.add_ooc_block("vendor_core_fifo", files=["vendor_core_fifo.v"])
     platform.build(Top(), ooc_cache_dir="/var/cache/amaranth-ooc", ooc_jobs=2)
 
 The following overrides apply:
