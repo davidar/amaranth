@@ -1,5 +1,7 @@
 import hashlib
+import json
 import re
+import warnings
 from abc import abstractmethod
 
 from ..hdl import *
@@ -8,6 +10,7 @@ from ..lib.cdc import ResetSynchronizer
 from ..lib import io, wiring
 from ..build import *
 from ..back import verilog
+from .._toolchain.yosys import find_yosys, YosysError
 
 
 __all__ = ["XilinxPlatform"]
@@ -553,6 +556,30 @@ def _verilog_stub(module, ports):
     return "".join(lines)
 
 
+def _verilog_file_ports(module, files):
+    # The ports of `module` as declared by Verilog or SystemVerilog `files`, a list of (name, text)
+    # pairs, with the default values of its parameters, as a list of (name, direction, width,
+    # offset, upto) tuples; or None if they cannot be determined. The files are read by Yosys as
+    # libraries, so that only the module headers need to be understood.
+    script = []
+    for filename, text in files:
+        delimiter = "AMARANTH_EOF"
+        while delimiter in text:
+            delimiter += "_"
+        mode = " -sv" if filename.endswith(".sv") else ""
+        script.append(f"read_verilog -lib{mode} <<{delimiter}\n{text}\n{delimiter}")
+    script.append("write_json")
+    try:
+        output = find_yosys(lambda ver: ver >= (0, 40)).run(
+            ["-q", "-"], "\n".join(script), ignore_warnings=True)
+        ports = json.loads(output)["modules"][module]["ports"]
+    except (YosysError, ValueError, KeyError):
+        return None
+    return [(name, port["direction"], len(port["bits"]), port.get("offset", 0),
+             bool(port.get("upto", 0)))
+            for name, port in ports.items()]
+
+
 def _instance_ports(design, modules):
     # The ports with which `Instance`s in the design instantiate each of `modules`.
     instance_ports = {}
@@ -797,8 +824,10 @@ class _VivadoOOCPlan:
                 raise ValueError(f"Out-of-context block {module!r} is not instantiated in the "
                                  f"design")
 
-        # A block whose interface is known from the design has a black box stub: a block defined by
-        # the design, and a block defined by files that the design instantiates with `Instance`.
+        # A block whose interface is known has a black box stub: a block defined by the design, a
+        # block defined by files that the design instantiates with `Instance` (with the ports the
+        # design connects), and a block defined by Verilog files that only other blocks defined by
+        # files instantiate (with the ports its own files declare).
         instance_ports = _instance_ports(platform._design, file_blocks)
         self.stubs = {}
         for module in blocks:
@@ -808,6 +837,15 @@ class _VivadoOOCPlan:
                                                    _rtlil_ports(modules[rtlil_name][0]))
             elif module in instance_ports:
                 self.stubs[module] = _verilog_stub(module, list(instance_ports[module].values()))
+            else:
+                ports = platform._vivado_ooc_file_ports(module)
+                if ports is None:
+                    warnings.warn(f"The ports of out-of-context block {module!r} cannot be "
+                                  f"determined from its files, so the blocks instantiating it "
+                                  f"are synthesized after it, against its checkpoint",
+                                  stacklevel=2)
+                else:
+                    self.stubs[module] = _verilog_stub(module, ports)
 
         # The synthesis of a part reads the stubs of the blocks it instantiates that have one, and
         # the checkpoints of the others, which must be synthesized first. Every block is put into
@@ -1629,6 +1667,7 @@ class XilinxPlatform(TemplatedPlatform):
 
         self._ooc_blocks = {}
         self._ooc_plan   = None
+        self._ooc_file_ports = {}
 
         # Determine device family.
         device = self.device.lower()
@@ -1740,7 +1779,7 @@ class XilinxPlatform(TemplatedPlatform):
                 if design_prefix is not None and module.startswith(design_prefix):
                     templates[f"{prefix}.v"] = self._vivado_ooc_verilog_template(index)
                 if (design_prefix is not None and module.startswith(design_prefix) or
-                        module in instantiated):
+                        module in instantiated or self._vivado_ooc_file_ports(module) is not None):
                     templates[f"{prefix}_stub.v"] = self._vivado_ooc_stub_template(index)
                 if block.constraints is not None:
                     templates[f"{prefix}.xdc"] = self._vivado_ooc_xdc_template(index)
@@ -1769,13 +1808,17 @@ class XilinxPlatform(TemplatedPlatform):
         """Synthesize a module out of context (Vivado toolchain only).
 
         The module is synthesized on its own, in a synthesis run with ``-mode out_of_context``,
-        into a design checkpoint. Each block whose ports are known from the design (a block defined
-        by the design, or a block defined by files that the design instantiates with
-        :class:`Instance`) has a black box stub, ``{{name}}_ooc_{{block}}_stub.v``, which declares
-        the ports the design connects. The rest of the design, and every block that instantiates
-        such a block, is synthesized against its stub, at the same time as the block itself. A
-        block defined by files that only another block defined by files instantiates is
-        synthesized first, and the block instantiating it is synthesized against its checkpoint.
+        into a design checkpoint. Each block has a black box stub, ``{{name}}_ooc_{{block}}_stub.v``,
+        which declares its ports: for a block defined by the design, or a block defined by files
+        that the design instantiates with :class:`Instance`, the ports the design connects; for a
+        block defined by Verilog or SystemVerilog files that only other blocks defined by files
+        instantiate, the ports its files declare, read by Yosys with the default values of its
+        parameters. The rest of the design, and every block that instantiates a block, is
+        synthesized against its stub, at the same time as the block itself. If the ports of a
+        block defined by files cannot be determined (because one of its files is a VHDL file, or
+        Yosys cannot read them, for example because they include other files), a warning is
+        emitted, the block is synthesized first, and the blocks instantiating it are synthesized
+        against its checkpoint.
         Once all synthesis has finished, each checkpoint is placed into the black box cells of its
         instances with ``read_checkpoint -cell``, the constraint files of the design are read once
         more to apply the constraints that name cells inside of the blocks, and the design is
@@ -1818,8 +1861,7 @@ class XilinxPlatform(TemplatedPlatform):
             those files must be listed in ``files``, and the module keeps its name. A block may
             instantiate other blocks. A block defined by files instantiates another block defined
             by files if its own files mention the module name of the other block outside of
-            comments; the inner block is synthesized first, and the outer block is synthesized
-            against its checkpoint.
+            comments.
         files : iterable of str
             Names of files added with :meth:`add_file` that are used only by this block. They
             are read by the synthesis of this block and not by the synthesis of the rest of the
@@ -1858,6 +1900,22 @@ class XilinxPlatform(TemplatedPlatform):
         if self._ooc_plan is None or self._ooc_plan[:2] != (rtlil_text, name):
             self._ooc_plan = (rtlil_text, name, _VivadoOOCPlan(self, rtlil_text, name))
         return self._ooc_plan[2]
+
+    def _vivado_ooc_file_ports(self, module):
+        # The ports declared by the files of a block defined by files, or None if they cannot be
+        # determined: if any of the files is not Verilog or SystemVerilog, or Yosys cannot read
+        # them (for example, because they include other files). Yosys runs once per distinct set
+        # of files.
+        files = [(filename, self.extra_files[filename])
+                 for filename in self._ooc_blocks[module].files]
+        if not files or not all(filename.endswith((".v", ".sv")) for filename, _ in files):
+            return None
+        files = [(filename, text if isinstance(text, str) else text.decode("utf-8"))
+                 for filename, text in files]
+        cache_key = (module, tuple(files))
+        if cache_key not in self._ooc_file_ports:
+            self._ooc_file_ports[cache_key] = _verilog_file_ports(module, files)
+        return self._ooc_file_ports[cache_key]
 
     def _vivado_ooc_stem(self, name, module):
         # The part of the file and run names that identifies a block. `module` is either the name

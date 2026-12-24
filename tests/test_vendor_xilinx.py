@@ -242,19 +242,25 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertRegex(tcl,
             r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
             r'top_ooc_handmade.dcp ooc_handmade \\\s+'
-            r'\[list "handmade.v" "top_ooc_leaf.dcp" \] \\')
-        # The design does not instantiate `leaf`, so it has no stub, and `handmade` is
-        # synthesized against its checkpoint, after the synthesis of the top-level design.
-        self.assertNotIn("top_ooc_leaf_stub.v", plan.files)
+            r'\[list "handmade.v" "top_ooc_leaf_stub.v" \] \\')
+        # The design does not instantiate `leaf`, so its stub declares the ports its own file
+        # declares, and `handmade` is synthesized against that stub, at the same time as `leaf`.
+        self.assertEqual(plan.files["top_ooc_leaf_stub.v"].split("\n", 1)[1],
+            "(* black_box *)\n"
+            "module leaf(clk, a, y);\n"
+            "  input clk;\n"
+            "  input [7:0] a;\n"
+            "  output [7:0] y;\n"
+            "endmodule\n")
         self.assertIn("top_ooc_handmade_stub.v", plan.files)
+        self.assertNotIn("add_files top_ooc_leaf_stub.v\n", tcl)
+        self.assertEqual(tcl.count("amaranth_ooc_launch\n"), 1)
         steps = [
             'amaranth_ooc_block "top.outer"',
+            'amaranth_ooc_block "handmade"',
             'amaranth_ooc_block "leaf"',
             "amaranth_ooc_launch\n",
             "synth_design -top top \n",
-            "amaranth_ooc_wait\n",
-            'amaranth_ooc_block "handmade"',
-            "amaranth_ooc_launch\n",
             "amaranth_ooc_wait\n",
             'amaranth_ooc_fill "top.outer" ',
             'amaranth_ooc_fill "handmade" ',
@@ -263,6 +269,53 @@ class XilinxOOCTestCase(FHDLTestCase):
         position = 0
         for step in steps:
             position = tcl.index(step, position) + len(step)
+
+    def test_nested_file_block_no_stub(self):
+        # When the ports of a block defined by files cannot be determined, the block
+        # instantiating it is synthesized against its checkpoint, after it.
+        platform = self.nested_file_platform(leaf='`include "missing.vh"\n' + LEAF_V)
+        with self.assertWarnsRegex(UserWarning,
+                r"^The ports of out-of-context block 'leaf' cannot be determined from its "
+                r"files, so the blocks instantiating it are synthesized after it, against its "
+                r"checkpoint$"):
+            plan = self.prepare(platform)
+        tcl = plan.files["top.tcl"]
+        self.assertNotIn("top_ooc_leaf_stub.v", plan.files)
+        self.assertRegex(tcl,
+            r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
+            r'top_ooc_handmade.dcp ooc_handmade \\\s+'
+            r'\[list "handmade.v" "top_ooc_leaf.dcp" \] \\')
+        steps = [
+            'amaranth_ooc_block "leaf"',
+            "amaranth_ooc_launch\n",
+            "synth_design -top top \n",
+            "amaranth_ooc_wait\n",
+            'amaranth_ooc_block "handmade"',
+            "amaranth_ooc_launch\n",
+            "amaranth_ooc_wait\n",
+            'amaranth_ooc_fill "handmade" ',
+            'amaranth_ooc_fill "leaf" ',
+        ]
+        position = 0
+        for step in steps:
+            position = tcl.index(step, position) + len(step)
+
+    def test_verilog_file_ports(self):
+        from amaranth.vendor._xilinx import _verilog_file_ports
+        self.assertEqual(_verilog_file_ports("m", [("m.sv", """
+            module other(input b); endmodule
+            module m #(parameter W = 4) (input clk, input [W-1:0] a, output logic [3:8] y,
+                                         inout [11:10] z);
+                sub u_sub(.a(a));
+            endmodule
+        """)]), [
+            ("clk", "input",  1, 0,  False),
+            ("a",   "input",  4, 0,  False),
+            ("y",   "output", 6, 3,  True),
+            ("z",   "inout",  2, 10, False),
+        ])
+        self.assertIsNone(_verilog_file_ports("missing", [("m.v", "module m(); endmodule")]))
+        self.assertIsNone(_verilog_file_ports("m", [("m.v", "module m(; endmodule")]))
 
     def test_nested_file_block_comment(self):
         # A module name mentioned only in a comment is not an instance.
@@ -274,9 +327,14 @@ class XilinxOOCTestCase(FHDLTestCase):
         reference = self.prepare(self.nested_file_platform())
         changed = self.prepare(self.nested_file_platform(leaf=LEAF_V + "// changed\n"))
         self.assertNotEqual(self.key(changed, "leaf"), self.key(reference, "leaf"))
-        # `handmade` reads the checkpoint of `leaf`; `top.outer` reads the stub of `handmade`.
-        self.assertNotEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
+        # `handmade` reads the stub of `leaf`, and `top.outer` the stub of `handmade`.
+        self.assertEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
         self.assertEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
+        # A change to the ports of `leaf` changes its stub.
+        ports = self.prepare(self.nested_file_platform(
+            leaf=LEAF_V.replace("input clk,", "input clk, input en,")))
+        self.assertNotEqual(self.key(ports, "handmade"), self.key(reference, "handmade"))
+        self.assertEqual(self.key(ports, "top.outer"), self.key(reference, "top.outer"))
 
     def test_wrong_nested_file_block_cycle(self):
         platform = self.nested_file_platform(
