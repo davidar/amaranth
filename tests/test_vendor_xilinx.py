@@ -21,9 +21,9 @@ class MockXilinxPlatform(XilinxPlatform):
 
 
 class Counter(Elaboratable):
-    def __init__(self, step=1):
+    def __init__(self, step=1, width=8):
         self.step = step
-        self.o    = Signal(8)
+        self.o    = Signal(width)
 
     def elaborate(self, platform):
         m = Module()
@@ -32,17 +32,18 @@ class Counter(Elaboratable):
 
 
 class Outer(Elaboratable):
-    def __init__(self, inner_step=1):
-        self.inner_step = inner_step
+    def __init__(self, inner_step=1, inner_width=8):
+        self.inner_step  = inner_step
+        self.inner_width = inner_width
         self.o = Signal(8)
 
     def elaborate(self, platform):
         m = Module()
-        m.submodules.inner = inner = Counter(self.inner_step)
+        m.submodules.inner = inner = Counter(self.inner_step, self.inner_width)
         hand = Signal(8)
         m.submodules.hand = Instance("handmade",
             i_clk=ClockSignal(),
-            i_a=inner.o,
+            i_a=inner.o[:8],
             o_y=hand,
         )
         m.d.sync += self.o.eq(hand)
@@ -50,13 +51,14 @@ class Outer(Elaboratable):
 
 
 class Top(Elaboratable):
-    def __init__(self, inner_step=1, other_step=1):
-        self.inner_step = inner_step
-        self.other_step = other_step
+    def __init__(self, inner_step=1, other_step=1, inner_width=8):
+        self.inner_step  = inner_step
+        self.other_step  = other_step
+        self.inner_width = inner_width
 
     def elaborate(self, platform):
         m = Module()
-        m.submodules.outer = outer = Outer(self.inner_step)
+        m.submodules.outer = outer = Outer(self.inner_step, self.inner_width)
         m.submodules.other = other = Counter(self.other_step)
         m.submodules.led = led = io.Buffer("o", platform.request("led", 0, dir="-"))
         m.d.comb += led.o.eq(outer.o[7] ^ other.o[7])
@@ -140,10 +142,37 @@ class XilinxOOCTestCase(FHDLTestCase):
             r'\[list "handmade.v" "top_ooc_outer.v" \] \\\s+'
             r'\[list \] \\\s+'
             r'""\n')
-        self.assertIn("read_checkpoint top_ooc_outer.dcp\n", tcl)
-        self.assertLess(tcl.index("read_checkpoint top_ooc_outer.dcp"),
-                        tcl.index("synth_design -top top"))
-        self.assertIn("IS_BLACKBOX", tcl)
+        # The top-level design is synthesized against the stub of the block while the block is
+        # synthesized, and the block is placed into its cell afterwards.
+        self.assertEqual(plan.files["top_ooc_outer_stub.v"].split("\n", 1)[1],
+            "(* black_box *)\n"
+            "module top_ooc_outer(clk, o);\n"
+            "  input clk;\n"
+            "  output [7:0] o;\n"
+            "endmodule\n")
+        self.assertNotIn("read_checkpoint top_ooc_outer.dcp", tcl)
+        self.assertNotIn("amaranth_ooc_wait\n", tcl[:tcl.index("synth_design -top top")])
+        steps = [
+            "add_files top.v\n",
+            "add_files top_ooc_outer_stub.v\n",
+            "read_xdc top.xdc\n",
+            'amaranth_ooc_block "top.outer"',
+            "amaranth_ooc_launch\n",
+            "synth_design -top top \n",
+            "amaranth_ooc_wait\n",
+            'amaranth_ooc_fill "top.outer" "top_ooc_outer" top_ooc_outer.dcp\n',
+            "IS_BLACKBOX]\n",
+            "read_xdc top.xdc\n",
+            "amaranth.vivado.false_path ==",
+            "(script_after_synth placeholder)",
+        ]
+        position = 0
+        for step in steps:
+            position = tcl.index(step, position) + len(step)
+        # Each black box is looked up again by name before its checkpoint is read, since reading
+        # a checkpoint into a cell invalidates the cell objects found before.
+        self.assertIn("set cell [get_property NAME [lindex $cells 0]]\n", tcl)
+        self.assertIn("read_checkpoint -cell $cell $dcp\n", tcl)
 
     def test_nested(self):
         plan = self.prepare(self.platform(blocks=[
@@ -156,15 +185,18 @@ class XilinxOOCTestCase(FHDLTestCase):
         self.assertNotIn("module \\top.outer.inner ", plan.files["top_ooc_outer.v"])
         self.assertIn("module top_ooc_outer_2e_inner(",
                       plan.files["top_ooc_outer_2e_inner.v"])
+        self.assertIn("module top_ooc_outer_2e_inner(", plan.files["top_ooc_outer_2e_inner_stub.v"])
         tcl = plan.files["top.tcl"]
-        inner = tcl.index('amaranth_ooc_block "top.outer.inner"')
-        outer = tcl.index('amaranth_ooc_block "top.outer"')
-        self.assertLess(inner, tcl.index("amaranth_ooc_synthesize\n", inner))
-        self.assertLess(tcl.index("amaranth_ooc_synthesize\n", inner), outer)
-        self.assertRegex(tcl,
-            r'\[list "handmade.v" "top_ooc_outer.v" "top_ooc_outer_2e_inner.dcp" \]')
-        self.assertIn("read_checkpoint top_ooc_outer.dcp\n", tcl)
-        self.assertIn("read_checkpoint top_ooc_outer_2e_inner.dcp\n", tcl)
+        # Both blocks are synthesized at once, the outer one against the stub of the inner one.
+        self.assertEqual(self.sources(plan, "top.outer"),
+                         ["handmade.v", "top_ooc_outer.v", "top_ooc_outer_2e_inner_stub.v"])
+        self.assertEqual(tcl.count("amaranth_ooc_launch\n"), 1)
+        self.assertLess(tcl.index('amaranth_ooc_block "top.outer.inner"'),
+                        tcl.index("amaranth_ooc_launch\n"))
+        self.assertNotIn("add_files top_ooc_outer_2e_inner_stub.v\n", tcl)
+        # The outer block is placed into its cell before the inner block.
+        self.assertLess(tcl.index('amaranth_ooc_fill "top.outer" '),
+                        tcl.index('amaranth_ooc_fill "top.outer.inner" '))
 
     def test_file_block(self):
         plan = self.prepare(self.platform(blocks=[
@@ -178,8 +210,16 @@ class XilinxOOCTestCase(FHDLTestCase):
             r'top_ooc_handmade.dcp ooc_handmade \\\s+'
             r'\[list "handmade.v" \] \\')
         self.assertNotIn("top_ooc_handmade.v", plan.files)
-        self.assertRegex(tcl,
-            r'\[list "top_ooc_outer.v" "top_ooc_handmade.dcp" \]')
+        self.assertEqual(self.sources(plan, "top.outer"),
+                         ["top_ooc_outer.v", "top_ooc_handmade_stub.v"])
+        # The stub of a block defined by files declares the ports the design connects.
+        self.assertEqual(plan.files["top_ooc_handmade_stub.v"].split("\n", 1)[1],
+            "(* black_box *)\n"
+            "module handmade(clk, a, y);\n"
+            "  input clk;\n"
+            "  input [7:0] a;\n"
+            "  output [7:0] y;\n"
+            "endmodule\n")
 
     def nested_file_platform(self, handmade=HANDMADE_NESTED_V, leaf=LEAF_V):
         platform = self.platform(blocks=[
@@ -203,10 +243,26 @@ class XilinxOOCTestCase(FHDLTestCase):
             r'amaranth_ooc_block "handmade" "handmade" \\\s+[0-9a-f]{64} \\\s+'
             r'top_ooc_handmade.dcp ooc_handmade \\\s+'
             r'\[list "handmade.v" "top_ooc_leaf.dcp" \] \\')
-        leaf     = tcl.index('amaranth_ooc_block "leaf"')
-        handmade = tcl.index('amaranth_ooc_block "handmade"')
-        self.assertLess(tcl.index("amaranth_ooc_synthesize\n", leaf), handmade)
-        self.assertIn("read_checkpoint top_ooc_leaf.dcp\n", tcl)
+        # The design does not instantiate `leaf`, so it has no stub, and `handmade` is
+        # synthesized against its checkpoint, after the synthesis of the top-level design.
+        self.assertNotIn("top_ooc_leaf_stub.v", plan.files)
+        self.assertIn("top_ooc_handmade_stub.v", plan.files)
+        steps = [
+            'amaranth_ooc_block "top.outer"',
+            'amaranth_ooc_block "leaf"',
+            "amaranth_ooc_launch\n",
+            "synth_design -top top \n",
+            "amaranth_ooc_wait\n",
+            'amaranth_ooc_block "handmade"',
+            "amaranth_ooc_launch\n",
+            "amaranth_ooc_wait\n",
+            'amaranth_ooc_fill "top.outer" ',
+            'amaranth_ooc_fill "handmade" ',
+            'amaranth_ooc_fill "leaf" ',
+        ]
+        position = 0
+        for step in steps:
+            position = tcl.index(step, position) + len(step)
 
     def test_nested_file_block_comment(self):
         # A module name mentioned only in a comment is not an instance.
@@ -218,8 +274,9 @@ class XilinxOOCTestCase(FHDLTestCase):
         reference = self.prepare(self.nested_file_platform())
         changed = self.prepare(self.nested_file_platform(leaf=LEAF_V + "// changed\n"))
         self.assertNotEqual(self.key(changed, "leaf"), self.key(reference, "leaf"))
+        # `handmade` reads the checkpoint of `leaf`; `top.outer` reads the stub of `handmade`.
         self.assertNotEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
-        self.assertNotEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
+        self.assertEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
 
     def test_wrong_nested_file_block_cycle(self):
         platform = self.nested_file_platform(
@@ -229,6 +286,54 @@ class XilinxOOCTestCase(FHDLTestCase):
                 r"^Out-of-context blocks instantiate each other: "
                 r"'handmade' -> 'leaf' -> 'handmade'$"):
             self.prepare(platform)
+
+    def test_reread_constraints(self):
+        platform = self.platform()
+        platform.add_file("extra.xdc", "set_false_path -to [get_cells outer/inner/o_reg*]")
+        tcl = self.prepare(platform).files["top.tcl"]
+        fill = tcl.index("amaranth_ooc_fill ")
+        self.assertIn('read_xdc top.xdc\nread_xdc "extra.xdc"\n', tcl[:fill])
+        self.assertIn('read_xdc top.xdc\n    read_xdc "extra.xdc"\n', tcl[fill:])
+
+    def test_stub_identifiers(self):
+        from amaranth.vendor._xilinx import _verilog_stub
+        self.assertEqual(_verilog_stub("m", [
+                ("a", "input", 1, 0, False),
+                ("b$1", "output", 4, 2, False),
+                ("c.d", "inout", 3, 0, True),
+                ("output", "input", 2, 0, False),
+            ]),
+            "(* black_box *)\n"
+            "module m(a, \\b$1 , \\c.d , \\output );\n"
+            "  input a;\n"
+            "  output [5:2] \\b$1 ;\n"
+            "  inout [0:2] \\c.d ;\n"
+            "  input [1:0] \\output ;\n"
+            "endmodule\n")
+
+    def test_wrong_instance_parameters(self):
+        class WithParameters(Top):
+            def elaborate(self, platform):
+                m = super().elaborate(platform)
+                m.submodules.param = Instance("handmade", p_WIDTH=8, i_clk=ClockSignal())
+                return m
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'handmade' is instantiated with parameters, which "
+                r"out-of-context synthesis cannot apply$"):
+            self.prepare(self.platform(blocks=[("handmade", {"files": ["handmade.v"]})]),
+                         elaboratable=WithParameters())
+
+    def test_wrong_instance_ports(self):
+        class Narrow(Top):
+            def elaborate(self, platform):
+                m = super().elaborate(platform)
+                m.submodules.narrow = Instance("handmade", i_a=Signal(4))
+                return m
+        with self.assertRaisesRegex(ValueError,
+                r"^Out-of-context block 'handmade' is instantiated with different directions "
+                r"or widths of port 'a'$"):
+            self.prepare(self.platform(blocks=[("handmade", {"files": ["handmade.v"]})]),
+                         elaboratable=Narrow())
 
     def test_constraints(self):
         plan = self.prepare(self.platform(blocks=[
@@ -371,9 +476,15 @@ class XilinxOOCTestCase(FHDLTestCase):
         changed = self.prepare(self.platform(blocks=blocks), elaboratable=Top(inner_step=2))
         self.assertNotEqual(self.key(changed, "top.outer.inner"),
                             self.key(reference, "top.outer.inner"))
-        self.assertNotEqual(self.key(changed, "top.outer"),
-                            self.key(reference, "top.outer"))
+        # The outer block is synthesized against the stub of the inner block, which has not
+        # changed.
+        self.assertEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
         self.assertEqual(changed.files["top_ooc_outer.v"], reference.files["top_ooc_outer.v"])
+        # A change in the ports of the inner block changes its stub.
+        widened = self.prepare(self.platform(blocks=blocks), elaboratable=Top(inner_width=9))
+        self.assertNotEqual(widened.files["top_ooc_outer_2e_inner_stub.v"],
+                            reference.files["top_ooc_outer_2e_inner_stub.v"])
+        self.assertNotEqual(self.key(widened, "top.outer"), self.key(reference, "top.outer"))
 
     def test_key_owned_file(self):
         blocks = [("top.outer", {}), ("handmade", {"files": ["handmade.v"]})]
@@ -382,8 +493,8 @@ class XilinxOOCTestCase(FHDLTestCase):
         platform.extra_files["handmade.v"] += "// changed\n"
         changed = self.prepare(platform)
         self.assertNotEqual(self.key(changed, "handmade"), self.key(reference, "handmade"))
-        # The owner of the file is a child of `top.outer`.
-        self.assertNotEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
+        # The owner of the file is a child of `top.outer`, which reads its stub.
+        self.assertEqual(self.key(changed, "top.outer"), self.key(reference, "top.outer"))
 
     def test_wrong_toolchain(self):
         with self.assertRaisesRegex(NotImplementedError,

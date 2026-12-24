@@ -513,6 +513,100 @@ def _strip_src_attrs(text):
     return re.sub(rf"{attr} ?", "", text)
 
 
+_VERILOG_KEYWORDS = frozenset("""
+    always and assign automatic begin buf bufif0 bufif1 case casex casez cell cmos config deassign
+    default defparam design disable edge else end endcase endconfig endfunction endgenerate
+    endmodule endprimitive endspecify endtable endtask event for force forever fork function
+    generate genvar highz0 highz1 if ifnone incdir include initial inout input instance integer
+    join large liblist library localparam macromodule medium module nand negedge nmos nor
+    noshowcancelled not notif0 notif1 or output parameter pmos posedge primitive pull0 pull1
+    pulldown pullup pulsestyle_ondetect pulsestyle_onevent rcmos real realtime reg release repeat
+    rnmos rpmos rtran rtranif0 rtranif1 scalared showcancelled signed small specify specparam
+    strong0 strong1 supply0 supply1 table task time tran tranif0 tranif1 tri tri0 tri1 triand
+    trior trireg unsigned use uwire vectored wait wand weak0 weak1 while wire wor xnor xor
+""".split())
+
+
+def _verilog_identifier(name):
+    # Escape names in the same way as the Verilog backend of Yosys.
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name not in _VERILOG_KEYWORDS:
+        return name
+    return f"\\{name} "
+
+
+def _verilog_stub(module, ports):
+    # A black box declaration of `module`, with `ports` being a list of (name, direction, width,
+    # offset, upto) tuples, for synthesizing a design that instantiates the module before the
+    # module itself has been synthesized.
+    lines = ["(* black_box *)\n",
+             f"module {_verilog_identifier(module)}("
+             f"{', '.join(_verilog_identifier(name) for name, *_ in ports)});\n"]
+    for name, direction, width, offset, upto in ports:
+        if width == 1 and offset == 0:
+            bits = ""
+        elif upto:
+            bits = f"[{offset}:{offset + width - 1}] "
+        else:
+            bits = f"[{offset + width - 1}:{offset}] "
+        lines.append(f"  {direction} {bits}{_verilog_identifier(name)};\n")
+    lines.append("endmodule\n")
+    return "".join(lines)
+
+
+def _instance_ports(design, modules):
+    # The ports with which `Instance`s in the design instantiate each of `modules`.
+    instance_ports = {}
+    def visit(fragment):
+        if isinstance(fragment, Instance) and fragment.type in modules:
+            if fragment.parameters:
+                raise ValueError(f"Out-of-context block {fragment.type!r} is instantiated with "
+                                 f"parameters, which out-of-context synthesis cannot apply")
+            ports = instance_ports.setdefault(fragment.type, {})
+            for port_name, (value, kind) in fragment.ports.items():
+                direction = {"i": "input", "o": "output", "io": "inout"}[kind]
+                port = (port_name, direction, len(value), 0, False)
+                if ports.setdefault(port_name, port) != port:
+                    raise ValueError(f"Out-of-context block {fragment.type!r} is instantiated "
+                                     f"with different directions or widths of port "
+                                     f"{port_name!r}")
+        for subfragment, _name, _src_loc in fragment.subfragments:
+            visit(subfragment)
+    if design is not None:
+        visit(design.fragment)
+    return instance_ports
+
+
+def _rtlil_ports(chunk):
+    # The ports of an RTLIL module, in the order of their indices.
+    ports = []
+    for line in chunk.splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0] != "wire":
+            continue
+        width, offset, upto, direction, index = 1, 0, False, None, None
+        position = 1
+        while position < len(tokens) - 1:
+            token = tokens[position]
+            if token in ("width", "offset"):
+                value = int(tokens[position + 1])
+                if token == "width":
+                    width = value
+                else:
+                    offset = value
+                position += 2
+            elif token in ("input", "output", "inout"):
+                direction, index = token, int(tokens[position + 1])
+                position += 2
+            else:
+                upto = upto or token == "upto"
+                position += 1
+        if direction is not None:
+            name = tokens[-1]
+            ports.append((index, (name[1:] if name.startswith("\\") else name,
+                                  direction, width, offset, upto)))
+    return [port for _, port in sorted(ports)]
+
+
 class _VivadoOOCPlan:
     """The out-of-context blocks of a design: the Verilog source of the top-level design and of
     each block, the blocks instantiated directly by each of them, and the order in which the blocks
@@ -703,25 +797,60 @@ class _VivadoOOCPlan:
                 raise ValueError(f"Out-of-context block {module!r} is not instantiated in the "
                                  f"design")
 
-        # A block is synthesized after the blocks it instantiates, since its synthesis reads their
-        # checkpoints. The checkpoint of a block leaves the blocks it instantiates as black boxes;
-        # the synthesis of the top-level design reads the checkpoints of all blocks.
-        self.levels = []
-        level_of = {}
-        def level(module, path=()):
+        # A block whose interface is known from the design has a black box stub: a block defined by
+        # the design, and a block defined by files that the design instantiates with `Instance`.
+        instance_ports = _instance_ports(platform._design, file_blocks)
+        self.stubs = {}
+        for module in blocks:
+            rtlil_name = f"\\{module}"
+            if rtlil_name in modules:
+                self.stubs[module] = _verilog_stub(self.verilog_names[module],
+                                                   _rtlil_ports(modules[rtlil_name][0]))
+            elif module in instance_ports:
+                self.stubs[module] = _verilog_stub(module, list(instance_ports[module].values()))
+
+        # The synthesis of a part reads the stubs of the blocks it instantiates that have one, and
+        # the checkpoints of the others, which must be synthesized first. Every block is put into
+        # the black box cells of its instances after the synthesis of the top-level design.
+        self.stub_children = {module: [child for child in children if child in self.stubs]
+                              for module, children in self.children.items()}
+        self.dcp_children  = {module: [child for child in children if child not in self.stubs]
+                              for module, children in self.children.items()}
+        assert all(child in self.stubs for child in self.top_children)
+
+        checked = set()
+        def check_cycles(module, path=()):
             if module in path:
                 cycle = path[path.index(module):] + (module,)
                 raise ValueError(f"Out-of-context blocks instantiate each other: "
                                  f"{' -> '.join(map(repr, cycle))}")
+            if module not in checked:
+                for child in self.children[module]:
+                    check_cycles(child, path + (module,))
+                checked.add(module)
+        for module in self.top_children:
+            check_cycles(module)
+
+        self.levels = []
+        level_of = {}
+        def level(module):
             if module not in level_of:
-                level_of[module] = 1 + max((level(child, path + (module,))
-                                            for child in self.children[module]), default=-1)
+                level_of[module] = 1 + max(map(level, self.dcp_children[module]), default=-1)
             return level_of[module]
         for module in blocks:
             index = level(module)
             while len(self.levels) <= index:
                 self.levels.append([])
             self.levels[index].append(module)
+
+        self.fill_order = []
+        def order(module):
+            if module not in self.fill_order:
+                for child in self.children[module]:
+                    order(child)
+                self.fill_order.insert(0, module)
+        for module in reversed(self.top_children):
+            order(module)
 
     def key(self, platform, module, synth_design_opts):
         """Cache key of a block: covers every input of its synthesis, other than the version of
@@ -748,7 +877,10 @@ class _VivadoOOCPlan:
         for filename in self._mentioned_files[module]:
             feed(filename)
             feed(platform.extra_files[filename])
-        for child in sorted(self.children[module]):
+        for child in sorted(self.stub_children[module]):
+            feed(child)
+            feed(self.stubs[child])
+        for child in sorted(self.dcp_children[module]):
             feed(self.key(platform, child, synth_design_opts))
         return sha.hexdigest()
 
@@ -759,11 +891,13 @@ class _VivadoOOCPlan:
 
     def synth_sources(self, platform, name, module):
         """Files read by the synthesis of a block: additional source files, the Verilog source of
-        the block, and the checkpoints of the blocks it instantiates."""
+        the block, and the stubs or the checkpoints of the blocks it instantiates."""
         sources = self.source_files(platform, module)
         if module in self.verilog:
             sources.append(f"{name}_ooc_{platform._vivado_ooc_stem(name, module)}.v")
-        for child in self.children[module]:
+        for child in self.stub_children[module]:
+            sources.append(f"{name}_ooc_{platform._vivado_ooc_stem(name, child)}_stub.v")
+        for child in self.dcp_children[module]:
             sources.append(f"{name}_ooc_{platform._vivado_ooc_stem(name, child)}.dcp")
         return sources
 
@@ -819,6 +953,7 @@ class XilinxPlatform(TemplatedPlatform):
         * ``{{name}}_power.rpt``: Vivado report.
         * ``{{name}}_route.dcp``: Vivado design checkpoint.
         * ``{{name}}_ooc_{{block}}.dcp``: Vivado design checkpoint of an out-of-context block.
+        * ``{{name}}_ooc_{{block}}_stub.v``: black box stub of an out-of-context block.
         * ``{{name}}.bit``: binary bitstream with metadata.
         * ``{{name}}.bin``: binary bitstream.
 
@@ -944,6 +1079,11 @@ class XilinxPlatform(TemplatedPlatform):
                 {% endif %}
             {% endfor %}
             add_files {{name}}.v
+            {% if platform._ooc_blocks %}
+            {% for module in ooc.top_children %}
+            add_files {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}_stub.v
+            {% endfor %}
+            {% endif %}
             read_xdc {{name}}.xdc
             {% for file in platform.iter_files(".xdc") -%}
                 read_xdc {{file|tcl_quote}}
@@ -953,13 +1093,14 @@ class XilinxPlatform(TemplatedPlatform):
                 set ooc_cache_dir {{get_override("ooc_cache_dir")|default("")|tcl_quote}}
                 set ooc_jobs {{get_override("ooc_jobs")|default("")|tcl_quote}}
                 set ooc_version [version -short]
-                set ooc_runs [list]
+                set ooc_pending [list]
+                set ooc_running [list]
                 proc amaranth_ooc_entry {key} {
                     global ooc_cache_dir ooc_version
                     return [file join $ooc_cache_dir $key $ooc_version]
                 }
                 proc amaranth_ooc_block {module top key dcp run sources constraints opts} {
-                    global ooc_cache_dir ooc_runs
+                    global ooc_cache_dir ooc_pending
                     if {$ooc_cache_dir eq ""} {
                         puts "Amaranth: out-of-context block $module: no cache, synthesizing"
                     } elseif {[file exists [file join [amaranth_ooc_entry $key] block.dcp]]} {
@@ -981,17 +1122,22 @@ class XilinxPlatform(TemplatedPlatform):
                         -srcset $run -constrset ${run}_constrs
                     set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} \
                         -value "-mode out_of_context $opts" -objects [get_runs $run]
-                    lappend ooc_runs [list $run $module $top $key $dcp]
+                    lappend ooc_pending [list $run $module $top $key $dcp]
                 }
-                proc amaranth_ooc_synthesize {} {
-                    global ooc_cache_dir ooc_jobs ooc_runs
-                    if {[llength $ooc_runs] == 0} {
+                proc amaranth_ooc_launch {} {
+                    global ooc_jobs ooc_pending ooc_running
+                    if {[llength $ooc_pending] == 0} {
                         return
                     }
-                    set runs [lmap entry $ooc_runs {lindex $entry 0}]
+                    set runs [lmap entry $ooc_pending {lindex $entry 0}]
                     set jobs [expr {$ooc_jobs eq "" ? [llength $runs] : $ooc_jobs}]
                     launch_runs $runs -jobs $jobs
-                    foreach entry $ooc_runs {
+                    lappend ooc_running {*}$ooc_pending
+                    set ooc_pending [list]
+                }
+                proc amaranth_ooc_wait {} {
+                    global ooc_cache_dir ooc_running
+                    foreach entry $ooc_running {
                         lassign $entry run module top key dcp
                         wait_on_run $run
                         set directory [get_property DIRECTORY [get_runs $run]]
@@ -1017,9 +1163,30 @@ class XilinxPlatform(TemplatedPlatform):
                             puts "Amaranth: out-of-context block $module: stored in cache ($key)"
                         }
                     }
-                    set ooc_runs [list]
+                    set ooc_running [list]
+                }
+                proc amaranth_ooc_fill {module ref dcp} {
+                    # Reading a checkpoint into a cell changes the netlist, so the black boxes left
+                    # are looked up again by name after each one.
+                    set filled [list]
+                    while {1} {
+                        set cells [get_cells -quiet -hierarchical -filter "IS_BLACKBOX && REF_NAME == \"$ref\""]
+                        if {[llength $cells] == 0} {
+                            break
+                        }
+                        set cell [get_property NAME [lindex $cells 0]]
+                        if {$cell in $filled} {
+                            error "Out-of-context block $module: cell $cell is a black box after reading $dcp"
+                        }
+                        read_checkpoint -cell $cell $dcp
+                        lappend filled $cell
+                    }
+                    puts "Amaranth: out-of-context block $module: placed into [llength $filled] cells"
                 }
                 {% for level in ooc.levels %}
+                    {% if not loop.first %}
+                        amaranth_ooc_wait
+                    {% endif %}
                     {% for module in level %}
                         {% set stem = platform._vivado_ooc_stem(name, module) %}
                         amaranth_ooc_block {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}} \
@@ -1029,20 +1196,25 @@ class XilinxPlatform(TemplatedPlatform):
                             [list {% for file in ooc.synth_constraints(platform, name, module) %}{{file|tcl_quote}} {% endfor %}] \
                             {{ooc_synth_opts|tcl_quote}}
                     {% endfor %}
-                    amaranth_ooc_synthesize
+                    amaranth_ooc_launch
+                    {% if loop.first %}
+                        synth_design -top {{name}} {{get_override("synth_design_opts")}}
+                    {% endif %}
                 {% endfor %}
-                {% for level in ooc.levels %}
-                    {% for module in level %}
-                        read_checkpoint {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}.dcp
-                    {% endfor %}
+                amaranth_ooc_wait
+                {% for module in ooc.fill_order %}
+                    amaranth_ooc_fill {{module|tcl_quote}} {{ooc.verilog_names[module]|tcl_quote}} {{name}}_ooc_{{platform._vivado_ooc_stem(name, module)}}.dcp
                 {% endfor %}
-            {% endif %}
-            synth_design -top {{name}} {{get_override("synth_design_opts")}}
-            {% if platform._ooc_blocks %}
                 set black_boxes [get_cells -quiet -hierarchical -filter IS_BLACKBOX]
                 if {[llength $black_boxes] != 0} {
                     error "Black boxes are left after reading out-of-context checkpoints: $black_boxes"
                 }
+                read_xdc {{name}}.xdc
+                {% for file in platform.iter_files(".xdc") %}
+                read_xdc {{file|tcl_quote}}
+                {% endfor %}
+            {% else %}
+            synth_design -top {{name}} {{get_override("synth_design_opts")}}
             {% endif %}
             foreach cell [get_cells -quiet -hier -filter {amaranth.vivado.false_path == "TRUE"}] {
                 set_false_path -to $cell
@@ -1561,10 +1733,15 @@ class XilinxPlatform(TemplatedPlatform):
             # Blocks defined by the design have names starting with the name of the design; the
             # rest are defined by files, and have no Verilog source generated for them.
             design_prefix = f"{self._design.hierarchy[0]}." if self._design is not None else None
+            instantiated = _instance_ports(self._design, set(self._ooc_blocks)) \
+                           if self._ooc_blocks else {}
             for index, (module, block) in enumerate(self._ooc_blocks.items()):
                 prefix = f"{{{{name}}}}_ooc_{{{{platform._vivado_ooc_stem(name, {index})}}}}"
                 if design_prefix is not None and module.startswith(design_prefix):
                     templates[f"{prefix}.v"] = self._vivado_ooc_verilog_template(index)
+                if (design_prefix is not None and module.startswith(design_prefix) or
+                        module in instantiated):
+                    templates[f"{prefix}_stub.v"] = self._vivado_ooc_stub_template(index)
                 if block.constraints is not None:
                     templates[f"{prefix}.xdc"] = self._vivado_ooc_xdc_template(index)
             return templates
@@ -1592,16 +1769,29 @@ class XilinxPlatform(TemplatedPlatform):
         """Synthesize a module out of context (Vivado toolchain only).
 
         The module is synthesized on its own, in a synthesis run with ``-mode out_of_context``,
-        into a design checkpoint. The runs of independent blocks execute in parallel; a block that
-        instantiates other blocks is synthesized after them, against their checkpoints. The rest
-        of the design is then synthesized against the checkpoints of the blocks it instantiates,
-        and implemented as a whole. Synthesis does not optimize across the boundary of a block.
+        into a design checkpoint. Each block whose ports are known from the design (a block defined
+        by the design, or a block defined by files that the design instantiates with
+        :class:`Instance`) has a black box stub, ``{{name}}_ooc_{{block}}_stub.v``, which declares
+        the ports the design connects. The rest of the design, and every block that instantiates
+        such a block, is synthesized against its stub, at the same time as the block itself. A
+        block defined by files that only another block defined by files instantiates is
+        synthesized first, and the block instantiating it is synthesized against its checkpoint.
+        Once all synthesis has finished, each checkpoint is placed into the black box cells of its
+        instances with ``read_checkpoint -cell``, the constraint files of the design are read once
+        more to apply the constraints that name cells inside of the blocks, and the design is
+        implemented as a whole. Synthesis does not optimize across the boundary of a block.
+
+        A block defined by files that the design instantiates must be instantiated without
+        parameters, since it is synthesized once with the default values of its parameters, and
+        every instance must connect each of its ports with the same direction and width.
 
         If the ``ooc_cache_dir`` override names a directory, the checkpoint of each block is stored
         there, under a key that covers every input of its synthesis: the Verilog source of the
         block, the files it reads and any other added files they mention by name (such as include
         files), its constraints, the part, the ``synth_design_opts`` override, the keys of the
-        blocks it instantiates, and the version of Vivado. The ``src`` attributes that Yosys emits
+        blocks it reads the checkpoints of, the stubs of the blocks it reads the stubs of, and the
+        version of Vivado. A change inside of a block whose stub is unchanged therefore leaves the
+        keys of the blocks that instantiate it unchanged. The ``src`` attributes that Yosys emits
         in Verilog, such as ``(* src = "top.py:12" *)``, are left out of the key, so that a file
         generated by Amaranth keeps its key when an unrelated edit moves the lines of its Python
         source. A later build that finds a checkpoint under the same key uses it instead of running
@@ -1683,6 +1873,11 @@ class XilinxPlatform(TemplatedPlatform):
         return (f"/* {{{{autogenerated}}}} */\n"
                 f"{{{{platform._vivado_ooc_plan(emit_rtlil(), name)"
                 f".verilog[platform._vivado_ooc_module({index})]}}}}")
+
+    def _vivado_ooc_stub_template(self, index):
+        return (f"/* {{{{autogenerated}}}} */\n"
+                f"{{{{platform._vivado_ooc_plan(emit_rtlil(), name)"
+                f".stubs[platform._vivado_ooc_module({index})]}}}}")
 
     def _vivado_ooc_xdc_template(self, index):
         return (f"# {{{{autogenerated}}}}\n"
