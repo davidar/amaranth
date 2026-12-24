@@ -100,6 +100,7 @@ Platform integration changes
 
 * Added: :meth:`XilinxPlatform.add_ooc_block` for synthesizing modules out of context with Vivado, with the ``ooc_cache_dir`` and ``ooc_jobs`` overrides.
 * Added: the ``script_after_opt`` override of the Vivado toolchain, for commands to run between ``opt_design`` and ``place_design``.
+* Added: the ``post_route_phys_opt`` override of the Vivado toolchain, which skips ``phys_opt_design`` after ``route_design`` when set to false.
 * Changed: the Gowin platform now uses ``nextpnr-himbaechel`` rather than ``nextpnr-gowin``.
 
 

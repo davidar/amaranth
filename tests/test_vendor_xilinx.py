@@ -494,3 +494,8 @@ class XilinxVivadoScriptTestCase(FHDLTestCase):
         self.assertNotIn("script_after_opt", self.prepare())
         tcl = self.prepare(script_after_opt="power_opt_design")
         self.assertIn("opt_design\npower_opt_design\nplace_design\n", tcl)
+
+    def test_post_route_phys_opt(self):
+        self.assertIn("\nphys_opt_design\n", self.prepare())
+        self.assertIn("\nphys_opt_design\n", self.prepare(post_route_phys_opt=True))
+        self.assertNotIn("phys_opt_design", self.prepare(post_route_phys_opt=False))

@@ -791,6 +791,8 @@ class XilinxPlatform(TemplatedPlatform):
         * ``script_after_opt``: inserts commands after ``opt_design`` in Tcl script.
         * ``script_after_place``: inserts commands after ``place_design`` in Tcl script.
         * ``script_after_route``: inserts commands after ``route_design`` in Tcl script.
+        * ``post_route_phys_opt``: if set to false, ``phys_opt_design`` is not run after
+          ``route_design``; it is run by default.
         * ``script_before_bitstream``: inserts commands before ``write_bitstream`` in Tcl script.
         * ``script_after_bitstream``: inserts commands after ``write_bitstream`` in Tcl script.
         * ``add_constraints``: inserts commands in XDC file.
@@ -1080,7 +1082,9 @@ class XilinxPlatform(TemplatedPlatform):
             report_clock_utilization -file {{name}}_clock_utilization.rpt
             route_design
             {{get_override("script_after_route")|default("# (script_after_route placeholder)")}}
+            {% if get_override_flag("post_route_phys_opt")|default(True) %}
             phys_opt_design
+            {% endif %}
             report_timing_summary -no_header -no_detailed_paths
             write_checkpoint -force {{name}}_route.dcp
             report_route_status -file {{name}}_route_status.rpt
